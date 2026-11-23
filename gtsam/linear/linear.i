@@ -3,6 +3,29 @@
 //*************************************************************************
 namespace gtsam {
 
+#include <gtsam/linear/MultifrontalParameters.h>
+class MultifrontalParameters {
+  enum class QRMode { Off, Allow, Force };
+  MultifrontalParameters();
+  gtsam::MultifrontalParameters::QRMode qrMode;
+};
+
+#include <gtsam/linear/Errors.h>
+// MATLAB proxy; Python uses native lists of vectors.
+class Errors {
+  Errors();
+  Errors(const gtsam::Errors& other);
+  size_t size() const;
+  bool empty() const;
+  void clear();
+  void push_back(const gtsam::Vector& value);
+  gtsam::Vector front() const;
+  gtsam::Vector back() const;
+  void pop_front();
+};
+
+double dot(const gtsam::Errors& a, const gtsam::Errors& b);
+
 #include <gtsam/base/SymmetricBlockMatrix.h>
 class SymmetricBlockMatrix {
   SymmetricBlockMatrix();
@@ -560,6 +583,7 @@ virtual class HessianFactor : gtsam::GaussianFactor {
   HessianFactor(gtsam::Key j1, gtsam::Key j2, gtsam::Key j3, gtsam::Matrix G11, gtsam::Matrix G12, gtsam::Matrix G13,
       gtsam::Vector g1, gtsam::Matrix G22, gtsam::Matrix G23, gtsam::Vector g2, gtsam::Matrix G33, gtsam::Vector g3,
       double f);
+  HessianFactor(const gtsam::KeyVector& keys, const gtsam::SymmetricBlockMatrix& augmentedInformation);
   HessianFactor(const gtsam::GaussianFactorGraph& factors);
 
   //Standard Interface
@@ -955,6 +979,8 @@ virtual class GaussianBayesTree {
                  gtsam::DefaultKeyFormatter) const;
 
   gtsam::VectorValues optimize() const;
+  gtsam::VectorValues backSubstitute(const gtsam::VectorValues& rhs) const;
+  gtsam::VectorValues backSubstituteTranspose(const gtsam::VectorValues& rhs) const;
   gtsam::VectorValues optimizeGradientSearch() const;
   gtsam::VectorValues gradient(const gtsam::VectorValues& x0) const;
   gtsam::VectorValues gradientAtZero() const;

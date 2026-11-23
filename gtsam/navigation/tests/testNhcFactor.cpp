@@ -1,225 +1,269 @@
+/* ----------------------------------------------------------------------------
+
+ * GTSAM Copyright 2010, Georgia Tech Research Corporation,
+ * Atlanta, Georgia 30332-0415
+ * All Rights Reserved
+ * Authors: Frank Dellaert, et al. (see THANKS for the full author list)
+
+ * See LICENSE for the license information
+
+ * -------------------------------------------------------------------------- */
+
 /**
  *  @file   testNhcFactor.cpp
+ *  @author inuex35
  *  @brief  Unit tests for the non-holonomic constraint (NHC) factors
  *  @date   July 4, 2026
  **/
 
+#include <CppUnitLite/TestHarness.h>
+#include <gtsam/inference/Symbol.h>
 #include <gtsam/navigation/NhcFactor.h>
 #include <gtsam/navigation/Scenario.h>
+#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/nonlinear/factorTesting.h>
-#include <gtsam/nonlinear/NonlinearFactorGraph.h>
-#include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
-#include <gtsam/inference/Symbol.h>
-
-#include <CppUnitLite/TestHarness.h>
-
-#include <cmath>
-#include <iostream>
 
 using namespace gtsam;
+using symbol_shorthand::M;
 using symbol_shorthand::V;
 using symbol_shorthand::X;
 
-static const Key kMount = 100;
-
-// Common measurement inputs.
-static const Vector3 kGyro(0.01, -0.02, 0.05);
-static const Vector3 kLever(-1.3, 0.1, 0.2);
-static const double kWheel = 2.0;
-static const SharedNoiseModel kModel =
-    noiseModel::Diagonal::Sigmas(Vector3(0.1, 0.05, 0.05));
-
-static const Pose3 kPose(Rot3::RzRyRx(0.1, -0.2, 0.3), Point3(1, 2, 3));
-static const Vector3 kVel(2.0, 0.3, -0.1);
-static const Vector3 kPhi(0.02, -0.01, 0.03);
-
 /* ************************************************************************* */
-// With identity rotation, world velocity = forward wheel speed, and no
-// lever/gyro/mount, the NHC residual is zero.
-TEST(NhcFactor, ZeroError) {
-  NhcFactor factor(X(0), V(0), Vector3::Zero(), Vector3::Zero(), kWheel, kModel);
-  Vector error = factor.evaluateError(Pose3(), Vector3(kWheel, 0.0, 0.0));
-  EXPECT(assert_equal(Vector(Vector3::Zero()), error, 1e-9));
+namespace generic_state {
+
+const Vector3 kAngularVelocity(0.01, -0.02, 0.05);
+const Vector3 kLeverArm(-1.3, 0.1, 0.2);
+const SharedNoiseModel kModel = noiseModel::Diagonal::Sigmas(Vector2(0.05, 0.05));
+const Pose3 kPose(Rot3::RzRyRx(0.1, -0.2, 0.3), Point3(1, 2, 3));
+const Vector3 kVelocity(2.0, 0.3, -0.1);
+const Rot3 kMountRotation = Rot3::RzRyRx(0.02, -0.01, 0.03);
+
+// Pure forward motion of the body has zero error at any speed.
+TEST(NhcFactor, ZeroErrorForForwardMotion) {
+  const NhcFactor factor(X(0), V(0), Vector3::Zero(), Vector3::Zero(), kModel);
+  const Vector3 forwardVelocity = kPose.rotation().rotate(Vector3(7.0, 0, 0));
+  EXPECT(assert_equal(Vector(Vector2::Zero()),
+                      factor.evaluateError(kPose, forwardVelocity), 1e-9));
 }
 
-/* ************************************************************************* */
+// The error is the lateral and vertical body velocity when frames are aligned.
+TEST(NhcFactor, ErrorIsLateralAndVerticalVelocity) {
+  const NhcFactor factor(X(0), V(0), Vector3::Zero(), Vector3::Zero(), kModel);
+  const Vector3 worldVelocity = kPose.rotation().rotate(Vector3(5.0, 0.2, -0.3));
+  EXPECT(assert_equal(Vector(Vector2(0.2, -0.3)),
+                      factor.evaluateError(kPose, worldVelocity), 1e-9));
+}
+
+// Analytic Jacobians of NhcFactor match numerical derivatives.
 TEST(NhcFactor, Jacobians) {
-  NhcFactor factor(X(0), V(0), kGyro, kLever, kWheel, kModel, kPhi);
+  const NhcFactor factor(X(0), V(0), kAngularVelocity, kLeverArm, kModel,
+                         kMountRotation);
   Values values;
   values.insert(X(0), kPose);
-  values.insert(V(0), kVel);
+  values.insert(V(0), kVelocity);
   EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-5, 1e-5);
 }
 
-/* ************************************************************************* */
-TEST(NhcFactorCalib, ZeroError) {
-  NhcFactorCalib factor(X(0), V(0), kMount, Vector3::Zero(), Vector3::Zero(),
-                        kWheel, kModel);
-  Vector error =
-      factor.evaluateError(Pose3(), Vector3(kWheel, 0.0, 0.0), Vector3::Zero());
-  EXPECT(assert_equal(Vector(Vector3::Zero()), error, 1e-9));
-}
-
-/* ************************************************************************* */
+// Analytic Jacobians of NhcFactorCalib match numerical derivatives.
 TEST(NhcFactorCalib, Jacobians) {
-  NhcFactorCalib factor(X(0), V(0), kMount, kGyro, kLever, kWheel, kModel);
+  const NhcFactorCalib factor(X(0), V(0), M(0), kAngularVelocity, kLeverArm,
+                              kModel);
   Values values;
   values.insert(X(0), kPose);
-  values.insert(V(0), kVel);
-  values.insert(kMount, kPhi);
+  values.insert(V(0), kVelocity);
+  values.insert(M(0), kMountRotation);
   EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-5, 1e-5);
 }
 
-/* ************************************************************************* */
-// The fixed-angle NhcFactor must match NhcFactorCalib evaluated at that angle.
-TEST(NhcFactor, MatchesCalibAtFixedPhi) {
-  NhcFactor f2(X(0), V(0), kGyro, kLever, kWheel, kModel, kPhi);
-  NhcFactorCalib f3(X(0), V(0), kMount, kGyro, kLever, kWheel, kModel);
-  EXPECT(assert_equal(f2.evaluateError(kPose, kVel),
-                      f3.evaluateError(kPose, kVel, kPhi), 1e-12));
+// NhcFactor with a fixed mounting rotation gives the same error as
+// NhcFactorCalib evaluated at that rotation.
+TEST(NhcFactor, MatchesCalibAtFixedMounting) {
+  const NhcFactor fixedFactor(X(0), V(0), kAngularVelocity, kLeverArm, kModel,
+                              kMountRotation);
+  const NhcFactorCalib calibFactor(X(0), V(0), M(0), kAngularVelocity,
+                                   kLeverArm, kModel);
+  EXPECT(assert_equal(fixedFactor.evaluateError(kPose, kVelocity),
+                      calibFactor.evaluateError(kPose, kVelocity,
+                                                kMountRotation),
+                      1e-12));
 }
 
-/* ************************************************************************* */
-// The forward-axis (roll) component of the mounting angle is unobservable:
-// rotating [wheel,0,0] about its own axis is a no-op, so at zero mounting angle
-// the first column of H_mountAngle is exactly zero (documented in the header).
+// When the constraint holds, rotation of the mounting about the forward axis
+// (roll) does not change the error, so that Jacobian column vanishes.
 TEST(NhcFactorCalib, ForwardAxisUnobservable) {
-  NhcFactorCalib factor(X(0), V(0), kMount, kGyro, kLever, kWheel, kModel);
-  const Vector3 zero3 = Vector3::Zero();
-  Matrix Hp, Hv, Hm;
-  factor.evaluateError(kPose, kVel, zero3, Hp, Hv, Hm);
-  const Vector3 col0 = Hm.col(0);
-  EXPECT(assert_equal(zero3, col0, 1e-9));
+  const NhcFactorCalib factor(X(0), V(0), M(0), Vector3::Zero(),
+                              Vector3::Zero(), kModel);
+  const Vector3 forwardVelocity = kPose.rotation().rotate(Vector3(7.0, 0, 0));
+  Matrix H_pose, H_velocity, H_mountRotation;
+  factor.evaluateError(kPose, forwardVelocity, Rot3(), H_pose, H_velocity,
+                       H_mountRotation);
+  EXPECT(assert_equal(Vector(Vector2::Zero()), Vector(H_mountRotation.col(0)),
+                      1e-9));
 }
 
+}  // namespace generic_state
 /* ************************************************************************* */
-// SAMPLE 1 — GTSAM-convention functional check.
-// Pose3 = wTb (body->world); velocity state is world-frame (NavState convention).
-// NHC drives body-frame velocity to [wheel,0,0], so optimizing for the velocity
-// with a fixed pose must recover  v_world = wRb * [wheel,0,0].
-TEST(NhcFactor, SampleRecoverWorldVelocity) {
-  const double wheel = 5.0;
-  const Rot3 wRb = Rot3::Yaw(30.0 * M_PI / 180.0);  // 30 deg heading
-  const Pose3 pose(wRb, Point3(10, 20, 0));
+namespace turning_vehicle {
 
-  const Vector3 zero3 = Vector3::Zero();
+// A vehicle whose reference point drives forward at 8 m/s while turning left.
+const double kSpeed = 8.0;
+const ConstantTwistScenario kScenario(Vector3(0.0, 0.0, 0.15),
+                                      Vector3(kSpeed, 0.0, 0.0));
+// The IMU sits ahead of, beside, and above the reference point, so the lever
+// arm from the IMU to the reference point is the negation of this offset.
+const Vector3 kImuOffset(1.3, 0.4, 0.5);
+
+// With the IMU offset from the reference point, the IMU itself moves sideways
+// during the turn, but the lever-arm correction makes the error vanish.
+TEST(NhcFactor, LeverArmCompensatesTurn) {
+  for (double t = 0.0; t < 4.0; t += 0.5) {
+    const Vector3 omega = kScenario.omega_b(t);
+    const NhcFactor factor(X(0), V(0), omega, -kImuOffset,
+                           noiseModel::Isotropic::Sigma(2, 0.05));
+    const Pose3 vehiclePose = kScenario.pose(t);
+    const Pose3 imuPose = vehiclePose * Pose3(Rot3(), kImuOffset);
+    const Vector3 imuVelocity = vehiclePose.rotation().rotate(
+        Vector3(kSpeed, 0.0, 0.0) + omega.cross(kImuOffset));
+    EXPECT(assert_equal(Vector(Vector2::Zero()),
+                        factor.evaluateError(imuPose, imuVelocity), 1e-9));
+  }
+}
+
+// A roof-mounted IMU sits well above the reference point, so rolling the body
+// moves it sideways. Only the vertical lever arm compensates that motion.
+TEST(NhcFactor, VerticalLeverArmCompensatesRoll) {
+  const double rollRate = 0.3;
+  const ConstantTwistScenario rollingScenario(Vector3(rollRate, 0.0, 0.15),
+                                              Vector3(kSpeed, 0.0, 0.0));
+  const Vector3 roofImuOffset(1.3, 0.4, 1.2);
+  const Vector3 horizontalImuOffset(1.3, 0.4, 0.0);
+  const SharedNoiseModel model = noiseModel::Isotropic::Sigma(2, 0.05);
+  for (double t = 0.0; t < 4.0; t += 0.5) {
+    const Vector3 omega = rollingScenario.omega_b(t);
+    const Pose3 vehiclePose = rollingScenario.pose(t);
+    const Pose3 imuPose = vehiclePose * Pose3(Rot3(), roofImuOffset);
+    const Vector3 imuVelocity = vehiclePose.rotation().rotate(
+        Vector3(kSpeed, 0.0, 0.0) + omega.cross(roofImuOffset));
+
+    const NhcFactor factor(X(0), V(0), omega, -roofImuOffset, model);
+    EXPECT(assert_equal(Vector(Vector2::Zero()),
+                        factor.evaluateError(imuPose, imuVelocity), 1e-9));
+
+    // Dropping the vertical lever arm leaves the roll-induced lateral velocity
+    // omega_x * height of the IMU above the reference point.
+    const NhcFactor horizontalOnly(X(0), V(0), omega, -horizontalImuOffset,
+                                   model);
+    EXPECT(assert_equal(Vector(Vector2(-rollRate * roofImuOffset.z(), 0.0)),
+                        horizontalOnly.evaluateError(imuPose, imuVelocity),
+                        1e-9));
+  }
+}
+
+}  // namespace turning_vehicle
+/* ************************************************************************* */
+namespace optimization {
+
+// With a fixed pose and a loose velocity prior, the NHC removes the lateral and
+// vertical velocity while keeping the forward speed from the prior.
+TEST(NhcFactor, ProjectsVelocityOntoForwardAxis) {
+  const Rot3 wRb = Rot3::Yaw(30.0 * M_PI / 180.0);
+  const Pose3 pose(wRb, Point3(10, 20, 0));
+  const Vector3 measuredVelocity = wRb.rotate(Vector3(5.0, 1.0, 0.5));
+
   NonlinearFactorGraph graph;
   graph.addPrior(X(0), pose, noiseModel::Isotropic::Sigma(6, 1e-6));
-  graph.emplace_shared<NhcFactor>(X(0), V(0), zero3, zero3, wheel,
-                                  noiseModel::Isotropic::Sigma(3, 1e-3));
+  graph.addPrior(V(0), measuredVelocity, noiseModel::Isotropic::Sigma(3, 1.0));
+  graph.emplace_shared<NhcFactor>(X(0), V(0), Vector3::Zero(), Vector3::Zero(),
+                                  noiseModel::Isotropic::Sigma(2, 1e-3));
 
-  Values init;
-  init.insert(X(0), pose);
-  init.insert(V(0), zero3);  // deliberately wrong initial velocity
-  const Values result = LevenbergMarquardtOptimizer(graph, init).optimize();
+  Values initial;
+  initial.insert(X(0), pose);
+  initial.insert(V(0), measuredVelocity);
+  const Values result = LevenbergMarquardtOptimizer(graph, initial).optimize();
 
-  const Vector3 vWorld = result.at<Vector3>(V(0));
-  const Vector3 expected = wRb.matrix() * Vector3(wheel, 0, 0);
-  const Vector3 vBody = wRb.matrix().transpose() * vWorld;  // back to body
-
-  std::cout << "[sample] recovered v_world = " << vWorld.transpose()
-            << "  (expected " << expected.transpose() << ")\n";
-  std::cout << "[sample] body-frame v      = " << vBody.transpose()
-            << "  (forward-only [wheel,0,0])\n";
-
-  EXPECT(assert_equal(expected, vWorld, 1e-4));
-  EXPECT(assert_equal(Vector3(wheel, 0, 0), vBody, 1e-4));
+  EXPECT(assert_equal(Vector3(wRb.rotate(Vector3(5.0, 0, 0))),
+                      result.at<Vector3>(V(0)), 1e-4));
 }
 
-/* ************************************************************************* */
-// SAMPLE 2 — NhcFactorCalib recovers a mounting misalignment from many epochs.
-// A body that truly drives forward but whose IMU is yaw-misaligned by phi_true
-// sees a lateral component; the calib factor should recover phi_true (the
-// observable yaw/pitch part; the forward-axis component stays at its prior).
-TEST(NhcFactorCalib, SampleRecoverMountAngle) {
-  const double wheel = 4.0;
-  const Vector3 phiTrue(0.0, 0.0, 0.08);  // ~4.6 deg yaw misalignment
-  const Vector3 zero3 = Vector3::Zero();
-  const Key kMountEst = 999;
+// Epochs at several headings recover the yaw of the mounting rotation.
+TEST(NhcFactorCalib, RecoverMountRotation) {
+  const double speed = 4.0;
+  const Rot3 trueMountRotation = Rot3::Yaw(0.08);
 
   NonlinearFactorGraph graph;
-  Values init;
-  init.insert(kMountEst, zero3);
-  // loose anchor keeps the unobservable roll DOF finite
-  graph.addPrior(kMountEst, zero3, noiseModel::Isotropic::Sigma(3, 1.0));
+  Values initial;
+  initial.insert(M(0), Rot3());
+  // A loose prior keeps the unobservable roll finite.
+  graph.addPrior(M(0), Rot3(), noiseModel::Isotropic::Sigma(3, 1.0));
 
-  // Several epochs at different headings, each with the true world velocity
-  // consistent with phiTrue, so the residual is minimized at phi = phiTrue.
   const double headings[] = {0.0, 0.5, 1.0, -0.7, 2.0};
-  int i = 0;
-  for (double h : headings) {
-    const Rot3 wRb = Rot3::Yaw(h);
-    const Pose3 pose(wRb, Point3::Zero());
-    // body velocity the IMU would see = Expmap(phiTrue) * [wheel,0,0]
-    const Vector3 vBody = Rot3::Expmap(phiTrue).rotate(Vector3(wheel, 0, 0));
-    const Vector3 vWorld = wRb.matrix() * vBody;
+  for (size_t i = 0; i < 5; ++i) {
+    const Pose3 pose(Rot3::Yaw(headings[i]), Point3::Zero());
+    const Vector3 bodyVelocity = trueMountRotation.rotate(Vector3(speed, 0, 0));
+    const Vector3 worldVelocity = pose.rotation().rotate(bodyVelocity);
 
     graph.addPrior(X(i), pose, noiseModel::Isotropic::Sigma(6, 1e-6));
-    graph.addPrior(V(i), vWorld, noiseModel::Isotropic::Sigma(3, 1e-6));
-    graph.emplace_shared<NhcFactorCalib>(X(i), V(i), kMountEst, Vector3::Zero(),
-                                         Vector3::Zero(), wheel,
-                                         noiseModel::Isotropic::Sigma(3, 1e-2));
-    init.insert(X(i), pose);
-    init.insert(V(i), vWorld);
-    ++i;
+    graph.addPrior(V(i), worldVelocity, noiseModel::Isotropic::Sigma(3, 1e-6));
+    graph.emplace_shared<NhcFactorCalib>(
+        X(i), V(i), M(0), Vector3::Zero(), Vector3::Zero(),
+        noiseModel::Isotropic::Sigma(2, 1e-2));
+    initial.insert(X(i), pose);
+    initial.insert(V(i), worldVelocity);
   }
 
-  const Values result = LevenbergMarquardtOptimizer(graph, init).optimize();
-  const Vector3 phiEst = result.at<Vector3>(kMountEst);
-  std::cout << "[sample] recovered phi = " << phiEst.transpose()
-            << "  (true " << phiTrue.transpose() << ")\n";
-  EXPECT_DOUBLES_EQUAL(phiTrue.z(), phiEst.z(), 1e-3);  // observable yaw part
+  const Values result = LevenbergMarquardtOptimizer(graph, initial).optimize();
+  EXPECT_DOUBLES_EQUAL(trueMountRotation.yaw(), result.at<Rot3>(M(0)).yaw(),
+                       1e-3);
 }
 
-/* ************************************************************************* */
-// SAMPLE 3 — realistic IMU trajectory from a GTSAM ConstantTwistScenario.
-// A vehicle drives at 8 m/s and turns left at 0.15 rad/s; the scenario provides
-// ground-truth pose(t), body gyro omega_b(t) and nav-frame velocity_n(t) --
-// exactly the inputs an IMU would feed the NHC factor. We fix each ground-truth
-// pose, feed the scenario gyro + wheel speed, and recover the world velocity.
-TEST(NhcFactor, SampleImuScenarioTrajectory) {
-  const double speed = 8.0;     // forward body speed [m/s]
-  const double yawRate = 0.15;  // left turn [rad/s]
-  const ConstantTwistScenario scenario(Vector3(0.0, 0.0, yawRate),
-                                       Vector3(speed, 0.0, 0.0));
-  const Vector3 zero3 = Vector3::Zero();
+// A mounting that differs in both pitch and yaw has its forward axis recovered.
+// Rotating the initial estimate by pi in yaw converges to the flipped forward
+// axis instead, since the NHC cannot tell forward from backward.
+TEST(NhcFactorCalib, RecoverPitchAndYawMountingUpToForwardSign) {
+  const double speed = 4.0;
+  const Rot3 trueMountRotation = Rot3::Ypr(0.08, -0.05, 0.0);
+  const Unit3 trueForwardAxis(trueMountRotation.rotate(Vector3::UnitX()));
 
   NonlinearFactorGraph graph;
-  Values init;
-  const double dt = 0.5;
-  const int N = 8;
-  for (int i = 0; i < N; ++i) {
-    const double t = i * dt;
-    const Pose3 pose = scenario.pose(t);       // ground-truth wTb
-    const Vector3 gyro = scenario.omega_b(t);  // body gyro from the scenario
+  Values initial;
+  const double headings[] = {0.0, 0.5, 1.0, -0.7, 2.0};
+  for (size_t i = 0; i < 5; ++i) {
+    const Pose3 pose(Rot3::Yaw(headings[i]), Point3::Zero());
+    const Vector3 worldVelocity =
+        pose.rotation().rotate(trueMountRotation.rotate(Vector3(speed, 0, 0)));
     graph.addPrior(X(i), pose, noiseModel::Isotropic::Sigma(6, 1e-6));
-    graph.emplace_shared<NhcFactor>(X(i), V(i), gyro, zero3, speed,
-                                    noiseModel::Isotropic::Sigma(3, 1e-3));
-    init.insert(X(i), pose);
-    init.insert(V(i), zero3);  // wrong initial velocity
+    graph.addPrior(V(i), worldVelocity, noiseModel::Isotropic::Sigma(3, 1e-6));
+    graph.emplace_shared<NhcFactorCalib>(
+        X(i), V(i), M(0), Vector3::Zero(), Vector3::Zero(),
+        noiseModel::Isotropic::Sigma(2, 1e-2));
+    initial.insert(X(i), pose);
+    initial.insert(V(i), worldVelocity);
   }
 
-  const Values result = LevenbergMarquardtOptimizer(graph, init).optimize();
+  // Returns the estimated forward axis bRv * e_x from an initial mounting,
+  // anchored by a loose prior that keeps the unobservable roll finite.
+  const auto estimatedForwardAxis = [&](const Rot3& initialMountRotation) {
+    NonlinearFactorGraph anchoredGraph = graph;
+    anchoredGraph.addPrior(M(0), initialMountRotation,
+                           noiseModel::Isotropic::Sigma(3, 1.0));
+    Values values = initial;
+    values.insert(M(0), initialMountRotation);
+    const Values result =
+        LevenbergMarquardtOptimizer(anchoredGraph, values).optimize();
+    return Unit3(result.at<Rot3>(M(0)).rotate(Vector3::UnitX()));
+  };
 
-  double maxErr = 0.0;
-  for (int i = 0; i < N; ++i) {
-    const Vector3 vTruth = scenario.velocity_n(i * dt);  // world-frame truth
-    const Vector3 vEst = result.at<Vector3>(V(i));
-    maxErr = std::max(maxErr, (vEst - vTruth).norm());
-    EXPECT(assert_equal(vTruth, vEst, 1e-3));
-  }
-  std::cout << "[sample] IMU scenario (" << N << " epochs, turning arc): "
-            << "max |v_est - v_truth| = " << maxErr << " m/s\n";
-  std::cout << "[sample]   t=0   v_truth=" << scenario.velocity_n(0).transpose()
-            << "   t=" << (N - 1) * dt
-            << " v_truth=" << scenario.velocity_n((N - 1) * dt).transpose()
-            << "  (heading rotates with the turn)\n";
+  EXPECT(assert_equal(trueForwardAxis, estimatedForwardAxis(Rot3()), 1e-3));
+  EXPECT(assert_equal(Unit3(-trueForwardAxis.unitVector()),
+                      estimatedForwardAxis(Rot3::Yaw(M_PI)), 1e-3));
 }
 
+}  // namespace optimization
 /* ************************************************************************* */
+
 int main() {
   TestResult tr;
   return TestRegistry::runAllTests(tr);
 }
-/* ************************************************************************* */

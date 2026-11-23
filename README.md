@@ -6,9 +6,9 @@
 <p align="center">
   <a href="https://borglab.github.io/gtsam/">
     <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="doc/images/gtsam-manifold-optimization-dark.png">
-      <source media="(prefers-color-scheme: light)" srcset="doc/images/gtsam-manifold-optimization-light.png">
-      <img alt="GTSAM manifold optimization workflow: build a factor graph, linearize and solve in tangent spaces, retract to manifolds, and iterate to convergence." src="doc/images/gtsam-manifold-optimization-light.png" width="100%">
+      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/borglab/gtsam/develop/doc/images/gtsam-manifold-optimization-dark.png">
+      <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/borglab/gtsam/develop/doc/images/gtsam-manifold-optimization-light.png">
+      <img alt="GTSAM manifold optimization workflow: build a factor graph, linearize and solve in tangent spaces, retract to manifolds, and iterate to convergence." src="https://raw.githubusercontent.com/borglab/gtsam/develop/doc/images/gtsam-manifold-optimization-light.png" width="100%">
     </picture>
   </a>
 </p>
@@ -80,7 +80,8 @@ Boost is optional. Two CMake flags govern its use:
 - `GTSAM_ENABLE_BOOST_SERIALIZATION=ON|OFF` controls Boost serialization of factor graphs, factors, and related types.
 
 Both options default to ON for ordinary CMake builds and OFF inside ROS 2
-`colcon` builds. If either option is ON, install
+builds (`colcon`, or an install prefix under `/opt/ros/`). If either option is
+ON, install
 [Boost](https://www.boost.org/users/download/) 1.70 or newer:
 
 - macOS: `brew install boost`

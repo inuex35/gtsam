@@ -605,16 +605,6 @@ TEST(DopplerFactor, Serialization) {
 }
 
 /* ************************************************************************* */
-TEST(NhcFactor, Serialization) {
-  SharedNoiseModel model = noiseModel::Isotropic::Sigma(3, 0.25);
-  NhcFactor f(0, 1, Vector3(0.01, -0.02, 0.05), Vector3(-1.3, 0.1, 0.2), 2.0,
-              model, Vector3(0.02, -0.01, 0.03));
-  EXPECT(equalsObj(f));
-  EXPECT(equalsXML(f));
-  EXPECT(equalsBinary(f));
-}
-
-/* ************************************************************************* */
 TEST(DopplerFactorArm, Serialization) {
   DopplerFactorArm f(0, 1, 2, 3, -1500.0, kLam, kSat1,
                      Point3(-1200, 2400, 800), kBase, kLever,
@@ -682,10 +672,22 @@ TEST(UndifferencedCarrierPhaseFactorArm, Serialization) {
 }
 
 /* ************************************************************************* */
+// Round-trips an NhcFactor, including its fixed mounting rotation.
+TEST(NhcFactor, Serialization) {
+  SharedNoiseModel model = noiseModel::Isotropic::Sigma(2, 0.25);
+  NhcFactor f(0, 1, Vector3(0.01, -0.02, 0.05), Vector3(-1.3, 0.1, 0.2), model,
+              Rot3::RzRyRx(0.02, -0.01, 0.03));
+  EXPECT(equalsObj(f));
+  EXPECT(equalsXML(f));
+  EXPECT(equalsBinary(f));
+}
+
+/* ************************************************************************* */
+// Round-trips an NhcFactorCalib.
 TEST(NhcFactorCalib, Serialization) {
-  SharedNoiseModel model = noiseModel::Isotropic::Sigma(3, 0.25);
+  SharedNoiseModel model = noiseModel::Isotropic::Sigma(2, 0.25);
   NhcFactorCalib f(0, 1, 2, Vector3(0.01, -0.02, 0.05), Vector3(-1.3, 0.1, 0.2),
-                   2.0, model);
+                   model);
   EXPECT(equalsObj(f));
   EXPECT(equalsXML(f));
   EXPECT(equalsBinary(f));

@@ -47,6 +47,22 @@ bool IncrementalFixedLagSmoother::equals(const FixedLagSmoother& rhs,
 FixedLagSmoother::Result IncrementalFixedLagSmoother::update(
     const NonlinearFactorGraph& newFactors, const Values& newTheta,
     const KeyTimestampMap& timestamps, const FactorIndices& factorsToRemove) {
+  return updateImpl(newFactors, newTheta, timestamps, factorsToRemove, KeySet(), KeySet());
+}
+
+/* ************************************************************************* */
+FixedLagSmoother::Result IncrementalFixedLagSmoother::update(
+    const NonlinearFactorGraph& newFactors, const Values& newTheta,
+    const KeyTimestampMap& timestamps, const FactorIndices& factorsToRemove,
+    const KeySet& keysToRetain, const KeySet& keysToRelease) {
+  return updateImpl(newFactors, newTheta, timestamps, factorsToRemove, keysToRetain, keysToRelease);
+}
+
+/* ************************************************************************* */
+FixedLagSmoother::Result IncrementalFixedLagSmoother::updateImpl(
+    const NonlinearFactorGraph& newFactors, const Values& newTheta,
+    const KeyTimestampMap& timestamps, const FactorIndices& factorsToRemove,
+    const KeySet& keysToRetain, const KeySet& keysToRelease) {
 
   const bool debug = ISDEBUG("IncrementalFixedLagSmoother update");
 
@@ -88,8 +104,23 @@ FixedLagSmoother::Result IncrementalFixedLagSmoother::update(
     }
   }
 
+  // Retention names a variable, so it must be one the smoother holds or one
+  // arriving in this update. Validate before any state mutation.
+  for (const Key key : keysToRetain) {
+    if (!isam_.valueExists(key) && !newTheta.exists(key)) {
+      throw std::invalid_argument(
+          "IncrementalFixedLagSmoother::update: cannot retain key '" +
+          DefaultKeyFormatter(key) +
+          "', because no value exists in the smoother or newTheta.");
+    }
+  }
+
   // Update the Timestamps associated with the factor keys
   updateKeyTimestampMap(timestamps);
+
+  // Apply retain/release before computing marginalization candidates so that
+  // releasing takes effect immediately in this same update call
+  updateRetainedKeys(keysToRetain, keysToRelease);
 
   // Get current timestamp
   double current_timestamp = getCurrentTimestamp();
@@ -97,7 +128,8 @@ FixedLagSmoother::Result IncrementalFixedLagSmoother::update(
   if (debug)
     std::cout << "Current Timestamp: " << current_timestamp << std::endl;
 
-  // Find the set of variables to be marginalized out
+  // Find the set of variables to be marginalized out (retained keys are excluded
+  // inside findKeysBefore, so recently released keys are now eligible here)
   KeyVector marginalizableKeys = findKeysBefore(
       current_timestamp - smootherLag_);
 
@@ -149,8 +181,10 @@ FixedLagSmoother::Result IncrementalFixedLagSmoother::update(
     std::cout << std::endl;
   }
 
-  // Force iSAM2 to put the marginalizable variables at the beginning
-  createOrderingConstraints(marginalizableKeys, isActive, constrainedKeys);
+  // Force iSAM2 to put the marginalizable variables at the beginning, and
+  // optionally the newest ones at the end
+  createOrderingConstraints(marginalizableKeys, newFactorKeys,
+                            current_timestamp, isActive, constrainedKeys);
 
   if (debug) {
     std::cout << "Constrained Keys: ";
@@ -266,16 +300,41 @@ void IncrementalFixedLagSmoother::eraseKeysBefore(double timestamp) {
 
 /* ************************************************************************* */
 void IncrementalFixedLagSmoother::createOrderingConstraints(
-    const KeyVector& marginalizableKeys,
-    const std::function<bool(Key)>& isActive,
+    const KeyVector& marginalizableKeys, const KeySet& newFactorKeys,
+    double currentTimestamp, const std::function<bool(Key)>& isActive,
     std::optional<FastMap<Key, int> >& constrainedKeys) const {
-  if (marginalizableKeys.size() > 0) {
+  // Without constraints, iSAM2 already orders the keys of the new factors last.
+  // Constraining only the marginalizable keys loses that, so the newest keys
+  // get their own last group, unless disabled.
+  if (marginalizableKeys.empty()) {
+    if (params_.newestKeysLast) {
+      // Nothing to marginalize: only the newest keys need a group, the others
+      // stay in the default group 0.
+      constrainedKeys = FastMap<Key, int>();
+      for (auto it = timestampKeyMap_.lower_bound(currentTimestamp);
+           it != timestampKeyMap_.end(); ++it) {
+        if (isActive(it->second)) {
+          (*constrainedKeys)[it->second] = 1;
+        }
+      }
+      for (Key key : newFactorKeys) {
+        (*constrainedKeys)[key] = 1;
+      }
+    }
+  } else {
     constrainedKeys = FastMap<Key, int>();
     // Generate ordering constraints so that the marginalizable variables will be eliminated first
-    // Set all variables to Group1
+    // Set all variables to Group1, or the newest ones to Group2 if enabled
     for(const TimestampKeyMap::value_type& timestamp_key: timestampKeyMap_) {
       if (isActive(timestamp_key.second)) {
-        constrainedKeys->operator[](timestamp_key.second) = 1;
+        const bool newest =
+            params_.newestKeysLast && timestamp_key.first >= currentTimestamp;
+        constrainedKeys->operator[](timestamp_key.second) = newest ? 2 : 1;
+      }
+    }
+    if (params_.newestKeysLast) {
+      for (Key key : newFactorKeys) {
+        constrainedKeys->operator[](key) = 2;
       }
     }
     // Set marginalizable variables to Group0

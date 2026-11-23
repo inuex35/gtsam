@@ -1,41 +1,59 @@
+/* ----------------------------------------------------------------------------
+
+ * GTSAM Copyright 2010, Georgia Tech Research Corporation,
+ * Atlanta, Georgia 30332-0415
+ * All Rights Reserved
+ * Authors: Frank Dellaert, et al. (see THANKS for the full author list)
+
+ * See LICENSE for the license information
+
+ * -------------------------------------------------------------------------- */
+
 /**
  *  @file   NhcFactor.h
- *  @brief  Non-holonomic constraint (NHC) factors for wheeled-vehicle odometry
+ *  @author inuex35
+ *  @brief  Non-holonomic constraint (NHC) factors for cars and other
+ *          non-holonomic robots
  *  @date   July 4, 2026
  **/
 #pragma once
 
-#include <gtsam/base/Matrix.h>
-#include <gtsam/base/Vector.h>
 #include <gtsam/geometry/Pose3.h>
+#include <gtsam/geometry/Rot3.h>
 #include <gtsam/nonlinear/NoiseModelFactorN.h>
-#include <gtsam/nonlinear/NonlinearFactor.h>
 
 #include <string>
 
 namespace gtsam {
 
 /**
- * Non-holonomic constraint (NHC) factor for a wheeled vehicle.
+ * Non-holonomic constraint (NHC) factor for a car or other non-holonomic robot.
  *
- * Enforces that, after correcting for the IMU->body lever arm and a (fixed)
- * IMU mounting misalignment, the body-frame velocity matches a forward-only
- * wheel odometry velocity (i.e. no lateral / vertical slip):
+ * A wheeled vehicle that does not slip has no lateral or vertical velocity at
+ * its reference point (typically the center of the rear axle). This factor
+ * expresses the velocity of that point in the vehicle frame and constrains its
+ * lateral and vertical components to zero:
  *
- *   v_body    = R_wb^T * v_world + gyro x leverArm   (lever-arm corrected)
- *   v_odo     = [wheelSpeed, 0, 0]                    (forward-only odometry)
- *   predicted = Rot3::Expmap(phi) * v_odo             (phi = mounting angle)
- *   error     = v_body - predicted                    (3-vector)
+ *   v_point   = wRb^T * v_world + omega x leverArm     (body frame)
+ *   v_vehicle = bRv^T * v_point                         (vehicle frame)
+ *   error     = [v_vehicle.y, v_vehicle.z]              (2-vector)
  *
- * Here the mounting misalignment @c phi is a *fixed constructor constant* (it
- * is not estimated). Pass Vector3::Zero() (the default) for a plain NHC, or a
- * known/calibrated value to apply a fixed mounting correction. The rotation is
- * applied exactly (Rot3::Expmap), so any known angle is handled correctly. Use
- * NhcFactorCalib instead to co-estimate the mounting angle online.
+ * Frames and inputs:
+ *   - The pose is the body (e.g. IMU) frame in the world, wTb; only its
+ *     rotation wRb enters the error.
+ *   - The velocity is the world-frame velocity of the body-frame origin.
+ *   - omega is the bias-corrected body-frame angular velocity.
+ *   - leverArm is the vector from the body-frame origin to the vehicle
+ *     reference point, expressed in the body frame.
+ *   - bRv is the mounting rotation: the orientation of the vehicle frame
+ *     (x forward, y lateral, z vertical) relative to the body frame.
  *
- * Connects two variables:
- *   - Pose3   body-in-world pose (only the rotation enters the error);
- *   - Vector3 world-frame velocity.
+ * The forward speed is not constrained; combine this factor with a
+ * wheel-odometry or other velocity measurement to observe it. The 2-D noise
+ * model is expressed in the vehicle frame (lateral, vertical).
+ *
+ * Here bRv is a fixed constant; the default identity means the body and vehicle
+ * frames are aligned. Use NhcFactorCalib to estimate bRv online.
  *
  * @ingroup navigation
  */
@@ -43,10 +61,9 @@ class GTSAM_EXPORT NhcFactor : public NoiseModelFactorN<Pose3, Vector3> {
  private:
   typedef NoiseModelFactorN<Pose3, Vector3> Base;
 
-  Vector3 gyro_;        ///< body-frame angular rate [rad/s]
-  Vector3 leverArm_;    ///< IMU->body lever arm [m], body frame
-  double vWheel_;       ///< forward wheel speed [m/s]
-  Vector3 mountAngle_;  ///< fixed IMU mounting misalignment [rad]
+  Vector3 angularVelocity_;  ///< body-frame angular velocity [rad/s]
+  Vector3 leverArm_;         ///< body origin -> vehicle reference point [m]
+  Rot3 mountRotation_;       ///< fixed vehicle-to-body rotation bRv
 
  public:
   using Base::evaluateError;
@@ -54,30 +71,27 @@ class GTSAM_EXPORT NhcFactor : public NoiseModelFactorN<Pose3, Vector3> {
   typedef std::shared_ptr<NhcFactor> shared_ptr;
   typedef NhcFactor This;
 
-  /** default constructor - only use for serialization */
+  /// Default constructor, for serialization only.
   NhcFactor()
-      : gyro_(Vector3::Zero()),
-        leverArm_(Vector3::Zero()),
-        vWheel_(0.0),
-        mountAngle_(Vector3::Zero()) {}
+      : angularVelocity_(Vector3::Zero()), leverArm_(Vector3::Zero()) {}
 
   ~NhcFactor() override = default;
 
   /**
-   * Construct an NhcFactor (fixed / non-estimated mounting angle).
+   * Construct an NhcFactor with a fixed mounting rotation.
    *
-   * @param poseKey     body-in-world Pose3 node.
-   * @param velocityKey world-frame Vector3 velocity node.
-   * @param gyro        body-frame angular rate [rad/s].
-   * @param leverArm    IMU->body lever arm [m], body frame.
-   * @param wheelSpeed  forward wheel odometry speed [m/s].
-   * @param model       3-D noise model (forward, lateral, vertical).
-   * @param mountAngle  fixed IMU mounting misalignment [rad] (default zero).
+   * @param poseKey         key of the body pose wTb.
+   * @param velocityKey     key of the world-frame velocity.
+   * @param angularVelocity bias-corrected body-frame angular velocity [rad/s].
+   * @param leverArm        body origin to vehicle reference point [m], body
+   *                        frame.
+   * @param model           2-D noise model (lateral, vertical) in the vehicle
+   *                        frame.
+   * @param mountRotation   fixed vehicle-to-body rotation bRv.
    */
-  NhcFactor(Key poseKey, Key velocityKey, const Vector3& gyro,
-            const Vector3& leverArm, double wheelSpeed,
-            const SharedNoiseModel& model,
-            const Vector3& mountAngle = Vector3::Zero());
+  NhcFactor(Key poseKey, Key velocityKey, const Vector3& angularVelocity,
+            const Vector3& leverArm, const SharedNoiseModel& model,
+            const Rot3& mountRotation = Rot3());
 
   /// @return a deep copy of this factor
   gtsam::NonlinearFactor::shared_ptr clone() const override {
@@ -85,34 +99,35 @@ class GTSAM_EXPORT NhcFactor : public NoiseModelFactorN<Pose3, Vector3> {
         gtsam::NonlinearFactor::shared_ptr(new This(*this)));
   }
 
-  /// print
+  /// Print the factor.
   void print(const std::string& s = "", const KeyFormatter& keyFormatter =
                                             DefaultKeyFormatter) const override;
 
-  /// equals
+  /// Check equality up to a tolerance.
   bool equals(const NonlinearFactor& expected,
               double tol = 1e-9) const override;
 
-  /// vector of errors
+  /// Return the lateral and vertical velocity of the vehicle reference point.
   Vector evaluateError(const Pose3& pose, const Vector3& velocity,
                        OptionalMatrixType H_pose,
                        OptionalMatrixType H_velocity) const override;
 
-  inline const Vector3& gyro() const { return gyro_; }
-  inline const Vector3& leverArm() const { return leverArm_; }
-  inline double wheelSpeed() const { return vWheel_; }
-  inline const Vector3& mountAngle() const { return mountAngle_; }
+  /// Body-frame angular velocity [rad/s].
+  const Vector3& angularVelocity() const { return angularVelocity_; }
+  /// Body origin to vehicle reference point [m].
+  const Vector3& leverArm() const { return leverArm_; }
+  /// Fixed vehicle-to-body rotation bRv.
+  const Rot3& mountRotation() const { return mountRotation_; }
 
  private:
-#if GTSAM_ENABLE_BOOST_SERIALIZATION  ///
+#if GTSAM_ENABLE_BOOST_SERIALIZATION
   friend class boost::serialization::access;
   template <class ARCHIVE>
   void serialize(ARCHIVE& ar, const unsigned int /*version*/) {
     ar& BOOST_SERIALIZATION_BASE_OBJECT_NVP(Base);
-    ar& BOOST_SERIALIZATION_NVP(gyro_);
+    ar& BOOST_SERIALIZATION_NVP(angularVelocity_);
     ar& BOOST_SERIALIZATION_NVP(leverArm_);
-    ar& BOOST_SERIALIZATION_NVP(vWheel_);
-    ar& BOOST_SERIALIZATION_NVP(mountAngle_);
+    ar& BOOST_SERIALIZATION_NVP(mountRotation_);
   }
 #endif
 };
@@ -122,33 +137,39 @@ template <>
 struct traits<NhcFactor> : public Testable<NhcFactor> {};
 
 /**
- * Non-holonomic constraint factor that co-estimates the IMU mounting angle.
+ * Non-holonomic constraint factor that also estimates the mounting rotation.
  *
- * Same error model as NhcFactor (predicted = Rot3::Expmap(phi) * v_odo), but
- * the mounting misalignment @c phi is an estimated Vector3 state (a persistent
- * calibration variable, typically shared across epochs and anchored by a loose
- * prior). Use this for online mounting calibration (e.g. an arbitrarily-mounted
- * device).
+ * Uses the same error model as NhcFactor, but the vehicle-to-body rotation bRv
+ * is an estimated Rot3 variable. It is typically shared by all factors along a
+ * trajectory and anchored by a loose prior, which supports online calibration
+ * of an arbitrarily mounted sensor: a misaligned mounting makes forward motion
+ * appear as lateral or vertical velocity.
  *
- * Note on observability: a forward-only NHC does not observe the component of
- * @c phi about the forward axis (rotating [v,0,0] about x is a no-op), so that
- * degree of freedom must be constrained by a prior or another sensor.
+ * Only the pitch and yaw of bRv are observable, scaled by the forward speed.
+ * Rotation about the vehicle's forward axis (roll) is never observable from
+ * the NHC alone: whenever the constraint holds, the reference-point velocity
+ * points along that axis and is unchanged by the rotation. Constrain the roll
+ * with a tight prior or another sensor. Mounting pitch and yaw are also
+ * correlated with errors in the body attitude, so the attitude must be
+ * observable from other measurements.
  *
- * Connects three variables:
- *   - Pose3   body-in-world pose (only the rotation enters the error);
- *   - Vector3 world-frame velocity;
- *   - Vector3 IMU mounting misalignment angle [rad] (small-angle model).
+ * The NHC also cannot tell the vehicle's forward axis from its backward axis:
+ * a mounting rotated by pi about the vehicle's vertical or lateral axis, which
+ * flips the forward axis, gives exactly the same error. Besides the roll
+ * ambiguity, the cost therefore has two minima, and the optimizer converges to
+ * the one nearest the initial estimate. Initialize bRv within 90 degrees of the
+ * true forward axis, or add a measurement of the signed forward speed, such as
+ * wheel odometry.
  *
  * @ingroup navigation
  */
 class GTSAM_EXPORT NhcFactorCalib
-    : public NoiseModelFactorN<Pose3, Vector3, Vector3> {
+    : public NoiseModelFactorN<Pose3, Vector3, Rot3> {
  private:
-  typedef NoiseModelFactorN<Pose3, Vector3, Vector3> Base;
+  typedef NoiseModelFactorN<Pose3, Vector3, Rot3> Base;
 
-  Vector3 gyro_;      ///< body-frame angular rate [rad/s]
-  Vector3 leverArm_;  ///< IMU->body lever arm [m], body frame
-  double vWheel_;     ///< forward wheel speed [m/s]
+  Vector3 angularVelocity_;  ///< body-frame angular velocity [rad/s]
+  Vector3 leverArm_;         ///< body origin -> vehicle reference point [m]
 
  public:
   using Base::evaluateError;
@@ -156,26 +177,27 @@ class GTSAM_EXPORT NhcFactorCalib
   typedef std::shared_ptr<NhcFactorCalib> shared_ptr;
   typedef NhcFactorCalib This;
 
-  /** default constructor - only use for serialization */
+  /// Default constructor, for serialization only.
   NhcFactorCalib()
-      : gyro_(Vector3::Zero()), leverArm_(Vector3::Zero()), vWheel_(0.0) {}
+      : angularVelocity_(Vector3::Zero()), leverArm_(Vector3::Zero()) {}
 
   ~NhcFactorCalib() override = default;
 
   /**
-   * Construct an NhcFactorCalib (estimated mounting angle).
+   * Construct an NhcFactorCalib with an estimated mounting rotation.
    *
-   * @param poseKey       body-in-world Pose3 node.
-   * @param velocityKey   world-frame Vector3 velocity node.
-   * @param mountAngleKey IMU mounting misalignment Vector3 [rad] node.
-   * @param gyro          body-frame angular rate [rad/s].
-   * @param leverArm      IMU->body lever arm [m], body frame.
-   * @param wheelSpeed    forward wheel odometry speed [m/s].
-   * @param model         3-D noise model (forward, lateral, vertical).
+   * @param poseKey          key of the body pose wTb.
+   * @param velocityKey      key of the world-frame velocity.
+   * @param mountRotationKey key of the vehicle-to-body rotation bRv.
+   * @param angularVelocity  bias-corrected body-frame angular velocity [rad/s].
+   * @param leverArm         body origin to vehicle reference point [m], body
+   *                         frame.
+   * @param model            2-D noise model (lateral, vertical) in the vehicle
+   *                         frame.
    */
-  NhcFactorCalib(Key poseKey, Key velocityKey, Key mountAngleKey,
-                 const Vector3& gyro, const Vector3& leverArm,
-                 double wheelSpeed, const SharedNoiseModel& model);
+  NhcFactorCalib(Key poseKey, Key velocityKey, Key mountRotationKey,
+                 const Vector3& angularVelocity, const Vector3& leverArm,
+                 const SharedNoiseModel& model);
 
   /// @return a deep copy of this factor
   gtsam::NonlinearFactor::shared_ptr clone() const override {
@@ -183,33 +205,33 @@ class GTSAM_EXPORT NhcFactorCalib
         gtsam::NonlinearFactor::shared_ptr(new This(*this)));
   }
 
-  /// print
+  /// Print the factor.
   void print(const std::string& s = "", const KeyFormatter& keyFormatter =
                                             DefaultKeyFormatter) const override;
 
-  /// equals
+  /// Check equality up to a tolerance.
   bool equals(const NonlinearFactor& expected,
               double tol = 1e-9) const override;
 
-  /// vector of errors
+  /// Return the lateral and vertical velocity of the vehicle reference point.
   Vector evaluateError(const Pose3& pose, const Vector3& velocity,
-                       const Vector3& mountAngle, OptionalMatrixType H_pose,
+                       const Rot3& mountRotation, OptionalMatrixType H_pose,
                        OptionalMatrixType H_velocity,
-                       OptionalMatrixType H_mountAngle) const override;
+                       OptionalMatrixType H_mountRotation) const override;
 
-  inline const Vector3& gyro() const { return gyro_; }
-  inline const Vector3& leverArm() const { return leverArm_; }
-  inline double wheelSpeed() const { return vWheel_; }
+  /// Body-frame angular velocity [rad/s].
+  const Vector3& angularVelocity() const { return angularVelocity_; }
+  /// Body origin to vehicle reference point [m].
+  const Vector3& leverArm() const { return leverArm_; }
 
  private:
-#if GTSAM_ENABLE_BOOST_SERIALIZATION  ///
+#if GTSAM_ENABLE_BOOST_SERIALIZATION
   friend class boost::serialization::access;
   template <class ARCHIVE>
   void serialize(ARCHIVE& ar, const unsigned int /*version*/) {
     ar& BOOST_SERIALIZATION_BASE_OBJECT_NVP(Base);
-    ar& BOOST_SERIALIZATION_NVP(gyro_);
+    ar& BOOST_SERIALIZATION_NVP(angularVelocity_);
     ar& BOOST_SERIALIZATION_NVP(leverArm_);
-    ar& BOOST_SERIALIZATION_NVP(vWheel_);
   }
 #endif
 };
