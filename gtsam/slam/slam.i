@@ -35,9 +35,9 @@ virtual class BetweenFactor : gtsam::NoiseModelFactor {
 
 #include <gtsam/slam/BetweenFactorUnit3.h>
 class BetweenFactorUnit3 : gtsam::NoiseModelFactor {
-  BetweenFactorUnit3(gtsam::Key key1, gtsam::Key key2, const gtsam::Unit3& measured,
+  BetweenFactorUnit3(gtsam::Key key1, gtsam::Key key2, const gtsam::Rot3& measured,
                      const gtsam::noiseModel::Base* noiseModel);
-  const gtsam::Unit3& measured() const;
+  const gtsam::Rot3& measured() const;
   void serialize() const;
 };
 

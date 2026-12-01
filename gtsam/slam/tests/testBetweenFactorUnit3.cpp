@@ -17,6 +17,7 @@
 #include <CppUnitLite/TestHarness.h>
 #include <gtsam/base/TestableAssertions.h>
 #include <gtsam/base/numericalDerivative.h>
+#include <gtsam/geometry/Rot3.h>
 #include <gtsam/geometry/Unit3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/slam/BetweenFactorUnit3.h>
@@ -26,30 +27,38 @@ using namespace gtsam::noiseModel;
 using namespace gtsam::symbol_shorthand;
 
 /* ************************************************************************* */
-TEST(BetweenFactorUnit3, ErrorZeroWhenEqual) {
-  const Unit3 p1(Point3(1, 0, 0));
-  const Unit3 measured(Point3(1, 0, 0));
-  BetweenFactorUnit3 factor(R(1), R(2), measured, Isotropic::Sigma(2, 0.1));
-  const Vector2 actual = factor.evaluateError(p1, p1);
+TEST(BetweenFactorUnit3, ZeroForIdentityMeasurement) {
+  const Unit3 p(0.1, -0.2, 0.8);
+  BetweenFactorUnit3 factor(R(1), R(2), Rot3(), Isotropic::Sigma(2, 0.1));
+  const Vector2 actual = factor.evaluateError(p, p);
   EXPECT(assert_equal(Vector(Vector2::Zero()), Vector(actual), 1e-9));
 }
 
 /* ************************************************************************* */
-TEST(BetweenFactorUnit3, ErrorNonZero) {
-  const Unit3 p1(Point3(1, 0, 0));
-  const Unit3 p2(Point3(0, 1, 0));
-  const Unit3 measured(Point3(1, 0, 0));
+TEST(BetweenFactorUnit3, RandomWalkResidualIsAngle) {
+  const Unit3 p1(1, 0, 0);
+  const Unit3 p2 = p1.retract(Vector2(0.8, 0.0));
+  BetweenFactorUnit3 factor(R(1), R(2), Rot3(), Isotropic::Sigma(2, 0.1));
+  const Vector2 actual = factor.evaluateError(p1, p2);
+  // localCoordinates returns the geodesic angle, not sin(angle).
+  EXPECT_DOUBLES_EQUAL(0.8, actual.norm(), 1e-9);
+}
+
+/* ************************************************************************* */
+TEST(BetweenFactorUnit3, ZeroForGeneralRotation) {
+  const Unit3 p1(0.1, -0.2, 0.8);
+  const Rot3 measured = Rot3::Ypr(0.3, -0.2, 0.5);
+  const Unit3 p2 = measured.rotate(p1);
   BetweenFactorUnit3 factor(R(1), R(2), measured, Isotropic::Sigma(2, 0.1));
   const Vector2 actual = factor.evaluateError(p1, p2);
-  // p2 is +90deg about z from p1; errorVector is the tangent projection, norm 1.
-  EXPECT_DOUBLES_EQUAL(1.0, actual.norm(), 1e-5);
+  EXPECT(assert_equal(Vector(Vector2::Zero()), Vector(actual), 1e-9));
 }
 
 /* ************************************************************************* */
 TEST(BetweenFactorUnit3, Jacobians) {
   const Unit3 p1(0.1, -0.2, 0.8);
-  const Unit3 p2 = p1.retract(Vector2(0.2, -0.1));
-  const Unit3 measured(Point3(1, 0, 0));
+  const Rot3 measured = Rot3::Ypr(0.3, -0.2, 0.5);
+  const Unit3 p2 = measured.rotate(p1).retract(Vector2(0.2, -0.1));
   BetweenFactorUnit3 factor(R(1), R(2), measured, Isotropic::Sigma(2, 0.1));
 
   Matrix actualH1, actualH2;
@@ -68,6 +77,15 @@ TEST(BetweenFactorUnit3, Jacobians) {
       },
       p1, p2, 1e-5);
   EXPECT(assert_equal(numericalH2, actualH2, 1e-5));
+}
+
+/* ************************************************************************* */
+TEST(BetweenFactorUnit3, AntipodeResidualIsPi) {
+  const Unit3 p1(1, 0, 0);
+  const Unit3 p2 = Unit3(-1, 0, 0);
+  BetweenFactorUnit3 factor(R(1), R(2), Rot3(), Isotropic::Sigma(2, 0.1));
+  const Vector2 actual = factor.evaluateError(p1, p2);
+  EXPECT_DOUBLES_EQUAL(M_PI, actual.norm(), 1e-9);
 }
 
 /* ************************************************************************* */
