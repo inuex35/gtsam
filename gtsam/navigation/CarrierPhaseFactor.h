@@ -472,6 +472,7 @@ class GTSAM_EXPORT DoubleDifferenceCarrierPhaseFactor
 
   gnss::DoubleDifferenceData dd_;
   double lam_ = 0;
+  double lamTarget_ = 0;
 
  public:
   // Expose the convenience evaluateError overloads from NoiseModelFactorN
@@ -491,6 +492,15 @@ class GTSAM_EXPORT DoubleDifferenceCarrierPhaseFactor
       const Point3& satRefRov, const Point3& satTargetRov,
       const Point3& satRefBase, const Point3& satTargetBase,
       const Point3& basePos, double lam,
+      const SharedNoiseModel& model = noiseModel::Unit::Create(1));
+
+  DoubleDifferenceCarrierPhaseFactor(
+      Key positionKey, Key ambRefKey, Key ambTargetKey,
+      double cpRovRefMeters, double cpBaseRefMeters,
+      double cpRovTargetMeters, double cpBaseTargetMeters,
+      const Point3& satRefRov, const Point3& satTargetRov,
+      const Point3& satRefBase, const Point3& satTargetBase,
+      const Point3& basePos, double lamRef, double lamTarget,
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
   gtsam::NonlinearFactor::shared_ptr clone() const override {
@@ -525,6 +535,7 @@ class GTSAM_EXPORT DoubleDifferenceCarrierPhaseFactor
     ar& boost::serialization::make_nvp("satTargetBase_", dd_.satTargetBase);
     ar& boost::serialization::make_nvp("basePos_", dd_.basePos);
     ar& BOOST_SERIALIZATION_NVP(lam_);
+    ar& BOOST_SERIALIZATION_NVP(lamTarget_);
   }
 #endif
 };
@@ -548,6 +559,7 @@ class GTSAM_EXPORT DoubleDifferenceCarrierPhaseFactorArm
 
   gnss::DoubleDifferenceData dd_;
   double lam_ = 0;
+  double lamTarget_ = 0;
   gnss::LeverArm arm_;
 
  public:
@@ -577,7 +589,27 @@ class GTSAM_EXPORT DoubleDifferenceCarrierPhaseFactorArm
       double cpRovTargetMeters, double cpBaseTargetMeters,
       const Point3& satRefRov, const Point3& satTargetRov,
       const Point3& satRefBase, const Point3& satTargetBase,
+      const Point3& basePos, double lamRef, double lamTarget,
+      const Point3& leverArm,
+      const SharedNoiseModel& model = noiseModel::Unit::Create(1));
+
+  DoubleDifferenceCarrierPhaseFactorArm(
+      Key poseKey, Key ambRefKey, Key ambTargetKey,
+      double cpRovRefMeters, double cpBaseRefMeters,
+      double cpRovTargetMeters, double cpBaseTargetMeters,
+      const Point3& satRefRov, const Point3& satTargetRov,
+      const Point3& satRefBase, const Point3& satTargetBase,
       const Point3& basePos, double lam,
+      const Point3& leverArm, const Pose3& ecef_T_nav,
+      const SharedNoiseModel& model = noiseModel::Unit::Create(1));
+
+  DoubleDifferenceCarrierPhaseFactorArm(
+      Key poseKey, Key ambRefKey, Key ambTargetKey,
+      double cpRovRefMeters, double cpBaseRefMeters,
+      double cpRovTargetMeters, double cpBaseTargetMeters,
+      const Point3& satRefRov, const Point3& satTargetRov,
+      const Point3& satRefBase, const Point3& satTargetBase,
+      const Point3& basePos, double lamRef, double lamTarget,
       const Point3& leverArm, const Pose3& ecef_T_nav,
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
@@ -616,6 +648,7 @@ class GTSAM_EXPORT DoubleDifferenceCarrierPhaseFactorArm
     ar& boost::serialization::make_nvp("satTargetBase_", dd_.satTargetBase);
     ar& boost::serialization::make_nvp("basePos_", dd_.basePos);
     ar& BOOST_SERIALIZATION_NVP(lam_);
+    ar& BOOST_SERIALIZATION_NVP(lamTarget_);
     ar& boost::serialization::make_nvp("bL_", arm_.b);
     ar& boost::serialization::make_nvp("ecef_T_nav_", arm_.ecef_T_nav);
   }

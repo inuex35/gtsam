@@ -797,6 +797,37 @@ TEST(TestDoubleDifferencePseudorangeFactorArm, equals) {
 }
 
 // *************************************************************************
+TEST(TestDoubleDifferencePseudorangeFactor, IfbJacobians) {
+  const auto factor = DoubleDifferencePseudorangeFactor(
+      Key(0), Key(1),
+      25000000.0, 24999500.0, 22000000.0, 21999800.0,
+      dd::kSatRefRov, dd::kSatTargetRov, dd::kSatRefBase, dd::kSatTargetBase,
+      dd::kBasePos, -5.0);
+
+  Values values;
+  values.insert(Key(0), dd::kTruePos);
+  values.insert(Key(1), 0.15);
+  EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-3, 1e-5);
+}
+
+// *************************************************************************
+TEST(TestDoubleDifferencePseudorangeFactorArm, IfbEcefTnavJacobians) {
+  const Pose3 ecef_T_nav = tokyo::ecefTnav();
+  const Point3 leverArm(0.1, 0.0, -0.5);
+  const auto factor = DoubleDifferencePseudorangeFactorArm(
+      Key(0), Key(1),
+      25000000.0, 24999500.0, 22000000.0, 21999800.0,
+      dd::kSatRefRov, dd::kSatTargetRov, dd::kSatRefBase, dd::kSatTargetBase,
+      dd::kBasePos, 3.0, leverArm, ecef_T_nav);
+
+  Values values;
+  values.insert(Key(0), Pose3(Rot3::RzRyRx(0.05, -0.03, 0.1),
+                               Point3(10.0, 20.0, 5.0)));
+  values.insert(Key(1), -0.2);
+  EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-3, 1e-5);
+}
+
+// *************************************************************************
 int main() {
   TestResult tr;
   return TestRegistry::runAllTests(tr);

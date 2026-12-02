@@ -335,18 +335,33 @@ DoubleDifferenceCarrierPhaseFactor::DoubleDifferenceCarrierPhaseFactor(
     const Point3& satRefBase, const Point3& satTargetBase,
     const Point3& basePos, const double lam,
     const SharedNoiseModel& model)
+    : DoubleDifferenceCarrierPhaseFactor(
+          positionKey, ambRefKey, ambTargetKey, cpRovRefMeters, cpBaseRefMeters,
+          cpRovTargetMeters, cpBaseTargetMeters, satRefRov, satTargetRov,
+          satRefBase, satTargetBase, basePos, lam, lam, model) {}
+
+//***************************************************************************
+DoubleDifferenceCarrierPhaseFactor::DoubleDifferenceCarrierPhaseFactor(
+    const Key positionKey, const Key ambRefKey, const Key ambTargetKey,
+    const double cpRovRefMeters, const double cpBaseRefMeters,
+    const double cpRovTargetMeters, const double cpBaseTargetMeters,
+    const Point3& satRefRov, const Point3& satTargetRov,
+    const Point3& satRefBase, const Point3& satTargetBase,
+    const Point3& basePos, const double lamRef, const double lamTarget,
+    const SharedNoiseModel& model)
     : Base(model, positionKey, ambRefKey, ambTargetKey),
       dd_{cpRovRefMeters, cpBaseRefMeters, cpRovTargetMeters,
           cpBaseTargetMeters, satRefRov, satTargetRov, satRefBase,
           satTargetBase, basePos},
-      lam_(lam) {}
+      lam_(lamRef),
+      lamTarget_(lamTarget) {}
 
 //***************************************************************************
 void DoubleDifferenceCarrierPhaseFactor::print(
     const std::string& s, const KeyFormatter& keyFormatter) const {
   std::cout << (s.empty() ? "" : s + " ")
             << "DoubleDifferenceCarrierPhaseFactor\n";
-  std::cout << "  lam: " << lam_ << "\n";
+  std::cout << "  lamRef: " << lam_ << ", lamTarget: " << lamTarget_ << "\n";
   Base::print("", keyFormatter);
 }
 
@@ -355,7 +370,8 @@ bool DoubleDifferenceCarrierPhaseFactor::equals(
     const NonlinearFactor& expected, double tol) const {
   const This* e = dynamic_cast<const This*>(&expected);
   return e != nullptr && Base::equals(*e, tol) && dd_.equals(e->dd_, tol) &&
-         std::abs(lam_ - e->lam_) < tol;
+         std::abs(lam_ - e->lam_) < tol &&
+         std::abs(lamTarget_ - e->lamTarget_) < tol;
 }
 
 //***************************************************************************
@@ -366,11 +382,11 @@ Vector1 DoubleDifferenceCarrierPhaseFactor::evaluateError(
   Matrix13 H_pos;
   const double ddModel = dd_.model(pos, Hpos ? &H_pos : nullptr);
   const double error =
-      ddModel + lam_ * (ambRef - ambTarget) - dd_.observed();
+      ddModel + lam_ * ambRef - lamTarget_ * ambTarget - dd_.observed();
 
   if (Hpos) *Hpos = H_pos;
   if (HambRef) *HambRef = Matrix{{lam_}};
-  if (HambTarget) *HambTarget = Matrix{{-lam_}};
+  if (HambTarget) *HambTarget = Matrix{{-lamTarget_}};
 
   return Vector1(error);
 }
@@ -384,11 +400,26 @@ DoubleDifferenceCarrierPhaseFactorArm::DoubleDifferenceCarrierPhaseFactorArm(
     const Point3& satRefBase, const Point3& satTargetBase,
     const Point3& basePos, const double lam, const Point3& leverArm,
     const SharedNoiseModel& model)
+    : DoubleDifferenceCarrierPhaseFactorArm(
+          poseKey, ambRefKey, ambTargetKey, cpRovRefMeters, cpBaseRefMeters,
+          cpRovTargetMeters, cpBaseTargetMeters, satRefRov, satTargetRov,
+          satRefBase, satTargetBase, basePos, lam, lam, leverArm, model) {}
+
+//***************************************************************************
+DoubleDifferenceCarrierPhaseFactorArm::DoubleDifferenceCarrierPhaseFactorArm(
+    const Key poseKey, const Key ambRefKey, const Key ambTargetKey,
+    const double cpRovRefMeters, const double cpBaseRefMeters,
+    const double cpRovTargetMeters, const double cpBaseTargetMeters,
+    const Point3& satRefRov, const Point3& satTargetRov,
+    const Point3& satRefBase, const Point3& satTargetBase,
+    const Point3& basePos, const double lamRef, const double lamTarget,
+    const Point3& leverArm, const SharedNoiseModel& model)
     : Base(model, poseKey, ambRefKey, ambTargetKey),
       dd_{cpRovRefMeters, cpBaseRefMeters, cpRovTargetMeters,
           cpBaseTargetMeters, satRefRov, satTargetRov, satRefBase,
           satTargetBase, basePos},
-      lam_(lam),
+      lam_(lamRef),
+      lamTarget_(lamTarget),
       arm_(leverArm) {}
 
 //***************************************************************************
@@ -400,11 +431,28 @@ DoubleDifferenceCarrierPhaseFactorArm::DoubleDifferenceCarrierPhaseFactorArm(
     const Point3& satRefBase, const Point3& satTargetBase,
     const Point3& basePos, const double lam, const Point3& leverArm,
     const Pose3& ecef_T_nav, const SharedNoiseModel& model)
+    : DoubleDifferenceCarrierPhaseFactorArm(
+          poseKey, ambRefKey, ambTargetKey, cpRovRefMeters, cpBaseRefMeters,
+          cpRovTargetMeters, cpBaseTargetMeters, satRefRov, satTargetRov,
+          satRefBase, satTargetBase, basePos, lam, lam, leverArm, ecef_T_nav,
+          model) {}
+
+//***************************************************************************
+DoubleDifferenceCarrierPhaseFactorArm::DoubleDifferenceCarrierPhaseFactorArm(
+    const Key poseKey, const Key ambRefKey, const Key ambTargetKey,
+    const double cpRovRefMeters, const double cpBaseRefMeters,
+    const double cpRovTargetMeters, const double cpBaseTargetMeters,
+    const Point3& satRefRov, const Point3& satTargetRov,
+    const Point3& satRefBase, const Point3& satTargetBase,
+    const Point3& basePos, const double lamRef, const double lamTarget,
+    const Point3& leverArm, const Pose3& ecef_T_nav,
+    const SharedNoiseModel& model)
     : Base(model, poseKey, ambRefKey, ambTargetKey),
       dd_{cpRovRefMeters, cpBaseRefMeters, cpRovTargetMeters,
           cpBaseTargetMeters, satRefRov, satTargetRov, satRefBase,
           satTargetBase, basePos},
-      lam_(lam),
+      lam_(lamRef),
+      lamTarget_(lamTarget),
       arm_(leverArm, ecef_T_nav) {}
 
 //***************************************************************************
@@ -412,7 +460,7 @@ void DoubleDifferenceCarrierPhaseFactorArm::print(
     const std::string& s, const KeyFormatter& keyFormatter) const {
   std::cout << (s.empty() ? "" : s + " ")
             << "DoubleDifferenceCarrierPhaseFactorArm\n";
-  std::cout << "  lam: " << lam_ << "\n";
+  std::cout << "  lamRef: " << lam_ << ", lamTarget: " << lamTarget_ << "\n";
   Base::print("", keyFormatter);
 }
 
@@ -421,7 +469,9 @@ bool DoubleDifferenceCarrierPhaseFactorArm::equals(
     const NonlinearFactor& expected, double tol) const {
   const This* e = dynamic_cast<const This*>(&expected);
   return e != nullptr && Base::equals(*e, tol) && dd_.equals(e->dd_, tol) &&
-         std::abs(lam_ - e->lam_) < tol && arm_.equals(e->arm_, tol);
+         std::abs(lam_ - e->lam_) < tol &&
+         std::abs(lamTarget_ - e->lamTarget_) < tol &&
+         arm_.equals(e->arm_, tol);
 }
 
 //***************************************************************************
@@ -437,11 +487,11 @@ Vector1 DoubleDifferenceCarrierPhaseFactorArm::evaluateError(
   const double ddModel =
       dd_.model(antennaPos, H_pose ? &H_antenna : nullptr);
   const double error =
-      ddModel + lam_ * (ambRef - ambTarget) - dd_.observed();
+      ddModel + lam_ * ambRef - lamTarget_ * ambTarget - dd_.observed();
 
   if (H_pose) *H_pose = arm_.antennaPoseJacobian(H_antenna, frame);
   if (HambRef) *HambRef = Matrix{{lam_}};
-  if (HambTarget) *HambTarget = Matrix{{-lam_}};
+  if (HambTarget) *HambTarget = Matrix{{-lamTarget_}};
 
   return Vector1(error);
 }

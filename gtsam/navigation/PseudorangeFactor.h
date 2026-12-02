@@ -645,16 +645,16 @@ struct traits<DifferentialPseudorangeFactorArm>
  * @ingroup navigation
  */
 class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
-    : public NoiseModelFactorN<Point3> {
+    : public NoiseModelFactor {
  private:
-  typedef NoiseModelFactorN<Point3> Base;
+  typedef NoiseModelFactor Base;
 
   gnss::DoubleDifferenceData dd_;  ///< Shared DD observation/geometry data.
+  bool hasIfb_ = false;
+  double deltaCh_ = 0.0;
 
  public:
-  // Expose the convenience evaluateError overloads from NoiseModelFactorN
-  // (e.g. the no-Jacobian and Matrix& variants used in tests).
-  using Base::evaluateError;
+  using Base::unwhitenedError;
   typedef std::shared_ptr<DoubleDifferencePseudorangeFactor> shared_ptr;
   typedef DoubleDifferencePseudorangeFactor This;
 
@@ -662,19 +662,6 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
 
   virtual ~DoubleDifferencePseudorangeFactor() = default;
 
-  /**
-   * @param positionKey   Rover Point3 ECEF position.
-   * @param prRovRef      Rover pseudorange for ref satellite [m].
-   * @param prBaseRef     Base pseudorange for ref satellite [m].
-   * @param prRovTarget   Rover pseudorange for target satellite [m].
-   * @param prBaseTarget  Base pseudorange for target satellite [m].
-   * @param satRefRov     Ref satellite ECEF at rover observation time [m].
-   * @param satTargetRov  Target satellite ECEF at rover observation time [m].
-   * @param satRefBase    Ref satellite ECEF at base observation time [m].
-   * @param satTargetBase Target satellite ECEF at base observation time [m].
-   * @param basePos       Base station ECEF position [m].
-   * @param model         1-D noise model.
-   */
   DoubleDifferencePseudorangeFactor(
       Key positionKey,
       double prRovRef, double prBaseRef,
@@ -682,6 +669,15 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
       const Point3& satRefRov, const Point3& satTargetRov,
       const Point3& satRefBase, const Point3& satTargetBase,
       const Point3& basePos,
+      const SharedNoiseModel& model = noiseModel::Unit::Create(1));
+
+  DoubleDifferencePseudorangeFactor(
+      Key positionKey, Key gammaKey,
+      double prRovRef, double prBaseRef,
+      double prRovTarget, double prBaseTarget,
+      const Point3& satRefRov, const Point3& satTargetRov,
+      const Point3& satRefBase, const Point3& satTargetBase,
+      const Point3& basePos, double deltaCh,
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
   gtsam::NonlinearFactor::shared_ptr clone() const override {
@@ -695,8 +691,15 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
   bool equals(const NonlinearFactor& expected,
               double tol = 1e-9) const override;
 
+  Vector unwhitenedError(const Values& x,
+                         OptionalMatrixVecType H = nullptr) const override;
+
   Vector evaluateError(const Point3& pos,
-                       OptionalMatrixType H) const override;
+                       OptionalMatrixType H = nullptr) const;
+
+  Vector evaluateError(const Point3& pos, const double& gammaIfb,
+                       OptionalMatrixType Hpos = nullptr,
+                       OptionalMatrixType Hgamma = nullptr) const;
 
  private:
 #if GTSAM_ENABLE_BOOST_SERIALIZATION
@@ -713,6 +716,8 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
     ar& boost::serialization::make_nvp("satRefBase_", dd_.satRefBase);
     ar& boost::serialization::make_nvp("satTargetBase_", dd_.satTargetBase);
     ar& boost::serialization::make_nvp("basePos_", dd_.basePos);
+    ar& BOOST_SERIALIZATION_NVP(hasIfb_);
+    ar& BOOST_SERIALIZATION_NVP(deltaCh_);
   }
 #endif
 };
@@ -725,22 +730,23 @@ struct traits<DoubleDifferencePseudorangeFactor>
  * Double-difference pseudorange factor with lever arm correction.
  *
  * Like DoubleDifferencePseudorangeFactor but uses Pose3 (position + attitude)
- * with lever arm offset. Optional ecef_T_nav for local navigation frame.
+ * with lever arm offset. Optional ecef_T_nav for local navigation frame and
+ * optional (gammaKey, deltaCh) for GLONASS FDMA IFB slope estimation.
  *
  * @ingroup navigation
  */
 class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
-    : public NoiseModelFactorN<Pose3> {
+    : public NoiseModelFactor {
  private:
-  typedef NoiseModelFactorN<Pose3> Base;
+  typedef NoiseModelFactor Base;
 
   gnss::DoubleDifferenceData dd_;
+  bool hasIfb_ = false;
+  double deltaCh_ = 0.0;
   gnss::LeverArm arm_;
 
  public:
-  // Expose the convenience evaluateError overloads from NoiseModelFactorN
-  // (e.g. the no-Jacobian and Matrix& variants used in tests).
-  using Base::evaluateError;
+  using Base::unwhitenedError;
   typedef std::shared_ptr<DoubleDifferencePseudorangeFactorArm> shared_ptr;
   typedef DoubleDifferencePseudorangeFactorArm This;
 
@@ -758,12 +764,31 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
   DoubleDifferencePseudorangeFactorArm(
+      Key poseKey, Key gammaKey,
+      double prRovRef, double prBaseRef,
+      double prRovTarget, double prBaseTarget,
+      const Point3& satRefRov, const Point3& satTargetRov,
+      const Point3& satRefBase, const Point3& satTargetBase,
+      const Point3& basePos, double deltaCh, const Point3& leverArm,
+      const SharedNoiseModel& model = noiseModel::Unit::Create(1));
+
+  DoubleDifferencePseudorangeFactorArm(
       Key poseKey,
       double prRovRef, double prBaseRef,
       double prRovTarget, double prBaseTarget,
       const Point3& satRefRov, const Point3& satTargetRov,
       const Point3& satRefBase, const Point3& satTargetBase,
       const Point3& basePos, const Point3& leverArm,
+      const Pose3& ecef_T_nav,
+      const SharedNoiseModel& model = noiseModel::Unit::Create(1));
+
+  DoubleDifferencePseudorangeFactorArm(
+      Key poseKey, Key gammaKey,
+      double prRovRef, double prBaseRef,
+      double prRovTarget, double prBaseTarget,
+      const Point3& satRefRov, const Point3& satTargetRov,
+      const Point3& satRefBase, const Point3& satTargetBase,
+      const Point3& basePos, double deltaCh, const Point3& leverArm,
       const Pose3& ecef_T_nav,
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
@@ -778,8 +803,15 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
   bool equals(const NonlinearFactor& expected,
               double tol = 1e-9) const override;
 
+  Vector unwhitenedError(const Values& x,
+                         OptionalMatrixVecType H = nullptr) const override;
+
   Vector evaluateError(const Pose3& pose,
-                       OptionalMatrixType H_pose) const override;
+                       OptionalMatrixType H_pose = nullptr) const;
+
+  Vector evaluateError(const Pose3& pose, const double& gammaIfb,
+                       OptionalMatrixType H_pose = nullptr,
+                       OptionalMatrixType Hgamma = nullptr) const;
 
   inline const Point3& leverArm() const { return arm_.b; }
   inline const std::optional<Pose3>& ecefTnav() const { return arm_.ecef_T_nav; }
@@ -799,6 +831,8 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
     ar& boost::serialization::make_nvp("satRefBase_", dd_.satRefBase);
     ar& boost::serialization::make_nvp("satTargetBase_", dd_.satTargetBase);
     ar& boost::serialization::make_nvp("basePos_", dd_.basePos);
+    ar& BOOST_SERIALIZATION_NVP(hasIfb_);
+    ar& BOOST_SERIALIZATION_NVP(deltaCh_);
     ar& boost::serialization::make_nvp("bL_", arm_.b);
     ar& boost::serialization::make_nvp("ecef_T_nav_", arm_.ecef_T_nav);
   }

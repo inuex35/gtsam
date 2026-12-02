@@ -1003,7 +1003,15 @@ virtual class DoubleDifferencePseudorangeFactor : gtsam::NoiseModelFactor {
                       const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                       const gtsam::Point3& basePos,
                       const gtsam::noiseModel::Base* model);
+  DoubleDifferencePseudorangeFactor(gtsam::Key positionKey, gtsam::Key gammaKey,
+                      double prRovRef, double prBaseRef,
+                      double prRovTarget, double prBaseTarget,
+                      const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
+                      const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
+                      const gtsam::Point3& basePos, double deltaCh,
+                      const gtsam::noiseModel::Base* model);
   gtsam::Vector evaluateError(const gtsam::Point3& pos) const;
+  gtsam::Vector evaluateError(const gtsam::Point3& pos, const double& gammaIfb) const;
   void serialize() const;
 };
 
@@ -1015,6 +1023,14 @@ virtual class DoubleDifferencePseudorangeFactorArm : gtsam::NoiseModelFactor {
                          const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                          const gtsam::Point3& basePos, const gtsam::Point3& leverArm,
                          const gtsam::noiseModel::Base* model);
+  DoubleDifferencePseudorangeFactorArm(gtsam::Key poseKey, gtsam::Key gammaKey,
+                         double prRovRef, double prBaseRef,
+                         double prRovTarget, double prBaseTarget,
+                         const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
+                         const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
+                         const gtsam::Point3& basePos, double deltaCh,
+                         const gtsam::Point3& leverArm,
+                         const gtsam::noiseModel::Base* model);
   DoubleDifferencePseudorangeFactorArm(gtsam::Key poseKey,
                          double prRovRef, double prBaseRef,
                          double prRovTarget, double prBaseTarget,
@@ -1023,7 +1039,16 @@ virtual class DoubleDifferencePseudorangeFactorArm : gtsam::NoiseModelFactor {
                          const gtsam::Point3& basePos, const gtsam::Point3& leverArm,
                          const gtsam::Pose3& ecef_T_nav,
                          const gtsam::noiseModel::Base* model);
+  DoubleDifferencePseudorangeFactorArm(gtsam::Key poseKey, gtsam::Key gammaKey,
+                         double prRovRef, double prBaseRef,
+                         double prRovTarget, double prBaseTarget,
+                         const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
+                         const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
+                         const gtsam::Point3& basePos, double deltaCh,
+                         const gtsam::Point3& leverArm, const gtsam::Pose3& ecef_T_nav,
+                         const gtsam::noiseModel::Base* model);
   gtsam::Vector evaluateError(const gtsam::Pose3& pose) const;
+  gtsam::Vector evaluateError(const gtsam::Pose3& pose, const double& gammaIfb) const;
   const gtsam::Point3& leverArm() const;
   void serialize() const;
 };
@@ -1153,6 +1178,14 @@ virtual class DoubleDifferenceCarrierPhaseFactor : gtsam::NoiseModelFactor {
                        const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                        const gtsam::Point3& basePos, double lam,
                        const gtsam::noiseModel::Base* model);
+  DoubleDifferenceCarrierPhaseFactor(gtsam::Key positionKey, gtsam::Key ambRefKey,
+                       gtsam::Key ambTargetKey,
+                       double cpRovRefMeters, double cpBaseRefMeters,
+                       double cpRovTargetMeters, double cpBaseTargetMeters,
+                       const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
+                       const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
+                       const gtsam::Point3& basePos, double lamRef, double lamTarget,
+                       const gtsam::noiseModel::Base* model);
   gtsam::Vector evaluateError(const gtsam::Point3& pos, const double& ambRef, const double& ambTarget) const;
   void serialize() const;
 };
@@ -1171,7 +1204,23 @@ virtual class DoubleDifferenceCarrierPhaseFactorArm : gtsam::NoiseModelFactor {
                           double cpRovTargetMeters, double cpBaseTargetMeters,
                           const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
                           const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
+                          const gtsam::Point3& basePos, double lamRef, double lamTarget,
+                          const gtsam::Point3& leverArm,
+                          const gtsam::noiseModel::Base* model);
+  DoubleDifferenceCarrierPhaseFactorArm(gtsam::Key poseKey, gtsam::Key ambRefKey, gtsam::Key ambTargetKey,
+                          double cpRovRefMeters, double cpBaseRefMeters,
+                          double cpRovTargetMeters, double cpBaseTargetMeters,
+                          const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
+                          const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                           const gtsam::Point3& basePos, double lam,
+                          const gtsam::Point3& leverArm, const gtsam::Pose3& ecef_T_nav,
+                          const gtsam::noiseModel::Base* model);
+  DoubleDifferenceCarrierPhaseFactorArm(gtsam::Key poseKey, gtsam::Key ambRefKey, gtsam::Key ambTargetKey,
+                          double cpRovRefMeters, double cpBaseRefMeters,
+                          double cpRovTargetMeters, double cpBaseTargetMeters,
+                          const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
+                          const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
+                          const gtsam::Point3& basePos, double lamRef, double lamTarget,
                           const gtsam::Point3& leverArm, const gtsam::Pose3& ecef_T_nav,
                           const gtsam::noiseModel::Base* model);
   gtsam::Vector evaluateError(const gtsam::Pose3& pose, const double& ambRef, const double& ambTarget) const;

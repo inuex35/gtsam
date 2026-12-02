@@ -494,6 +494,43 @@ TEST(TestDoubleDifferenceCarrierPhaseFactorArm, equals) {
 }
 
 // *************************************************************************
+TEST(TestDoubleDifferenceCarrierPhaseFactor, FdmaJacobians) {
+  const double lamRef = 299792458.0 / (1602.0e6 + 1 * 0.5625e6);
+  const double lamTgt = 299792458.0 / (1602.0e6 - 4 * 0.5625e6);
+  const auto factor = DoubleDifferenceCarrierPhaseFactor(
+      Key(0), Key(1), Key(2),
+      25000000.0, 24999500.0, 22000000.0, 21999800.0,
+      dd::kSatRefRov, dd::kSatTargetRov, dd::kSatRefBase, dd::kSatTargetBase,
+      dd::kBasePos, lamRef, lamTgt);
+
+  Values values;
+  values.insert(Key(0), dd::kTruePos);
+  values.insert(Key(1), 100.0);
+  values.insert(Key(2), 200.0);
+  EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-3, 1e-5);
+}
+
+// *************************************************************************
+TEST(TestDoubleDifferenceCarrierPhaseFactorArm, FdmaEcefTnavJacobians) {
+  const Pose3 ecef_T_nav = tokyo::ecefTnav();
+  const Point3 leverArm(0.1, 0.0, -0.5);
+  const double lamRef = 299792458.0 / (1602.0e6 + 1 * 0.5625e6);
+  const double lamTgt = 299792458.0 / (1602.0e6 - 4 * 0.5625e6);
+  const auto factor = DoubleDifferenceCarrierPhaseFactorArm(
+      Key(0), Key(1), Key(2),
+      25000000.0, 24999500.0, 22000000.0, 21999800.0,
+      dd::kSatRefRov, dd::kSatTargetRov, dd::kSatRefBase, dd::kSatTargetBase,
+      dd::kBasePos, lamRef, lamTgt, leverArm, ecef_T_nav);
+
+  Values values;
+  values.insert(Key(0), Pose3(Rot3::RzRyRx(0.05, -0.03, 0.1),
+                               Point3(10.0, 20.0, 5.0)));
+  values.insert(Key(1), 100.0);
+  values.insert(Key(2), 200.0);
+  EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-3, 1e-5);
+}
+
+// *************************************************************************
 int main() {
   TestResult tr;
   return TestRegistry::runAllTests(tr);
