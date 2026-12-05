@@ -799,7 +799,7 @@ TEST(TestDoubleDifferencePseudorangeFactorArm, equals) {
 // *************************************************************************
 // DoubleDifferencePseudorangeIfbFactor tests
 // *************************************************************************
-TEST(TestDoubleDifferencePseudorangeFactor, WithIfbZeroErrorAndJacobians) {
+TEST(TestDoubleDifferencePseudorangeFactor, WithBiasZeroErrorAndJacobians) {
   const double rRovRef = geodistRange(dd::kSatRefRov, dd::kTruePos);
   const double rRovTarget = geodistRange(dd::kSatTargetRov, dd::kTruePos);
   const double rBaseRef = geodistRange(dd::kSatRefBase, dd::kBasePos);
@@ -815,7 +815,7 @@ TEST(TestDoubleDifferencePseudorangeFactor, WithIfbZeroErrorAndJacobians) {
       dd::kSatRefRov, dd::kSatTargetRov, dd::kSatRefBase, dd::kSatTargetBase,
       dd::kBasePos);
 
-  const double error = factor.evaluateErrorWithIfb(dd::kTruePos, trueIfb)[0];
+  const double error = factor.evaluateErrorWithBias(dd::kTruePos, trueIfb)[0];
   EXPECT_DOUBLES_EQUAL(0.0, error, 1e-4);
 
   Values values;
@@ -825,7 +825,7 @@ TEST(TestDoubleDifferencePseudorangeFactor, WithIfbZeroErrorAndJacobians) {
 }
 
 // *************************************************************************
-TEST(TestDoubleDifferencePseudorangeFactorArm, WithIfbJacobians) {
+TEST(TestDoubleDifferencePseudorangeFactorArm, WithBiasJacobians) {
   const Point3 leverArm(0.1, 0.0, -0.5);
   const Pose3 ecef_T_nav = tokyo::ecefTnav();
   const auto factor = DoubleDifferencePseudorangeFactorArm(

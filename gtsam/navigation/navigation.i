@@ -1003,17 +1003,17 @@ virtual class DoubleDifferencePseudorangeFactor : gtsam::NoiseModelFactor {
                       const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                       const gtsam::Point3& basePos,
                       const gtsam::noiseModel::Base* model);
-  DoubleDifferencePseudorangeFactor(gtsam::Key positionKey, gtsam::Key ifbKey,
+  DoubleDifferencePseudorangeFactor(gtsam::Key positionKey, gtsam::Key biasKey,
                       double prRovRef, double prBaseRef,
                       double prRovTarget, double prBaseTarget,
-                      double deltaChannel,
+                      double biasScale,
                       const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
                       const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                       const gtsam::Point3& basePos,
                       const gtsam::noiseModel::Base* model);
   gtsam::Vector evaluateError(const gtsam::Point3& pos) const;
-  gtsam::Vector evaluateErrorWithIfb(const gtsam::Point3& pos, double ifb) const;
-  double deltaChannel() const;
+  gtsam::Vector evaluateErrorWithBias(const gtsam::Point3& pos, double bias) const;
+  double biasScale() const;
   void serialize() const;
 };
 
@@ -1033,26 +1033,26 @@ virtual class DoubleDifferencePseudorangeFactorArm : gtsam::NoiseModelFactor {
                          const gtsam::Point3& basePos, const gtsam::Point3& leverArm,
                          const gtsam::Pose3& ecef_T_nav,
                          const gtsam::noiseModel::Base* model);
-  DoubleDifferencePseudorangeFactorArm(gtsam::Key poseKey, gtsam::Key ifbKey,
+  DoubleDifferencePseudorangeFactorArm(gtsam::Key poseKey, gtsam::Key biasKey,
                          double prRovRef, double prBaseRef,
                          double prRovTarget, double prBaseTarget,
-                         double deltaChannel,
+                         double biasScale,
                          const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
                          const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                          const gtsam::Point3& basePos, const gtsam::Point3& leverArm,
                          const gtsam::noiseModel::Base* model);
-  DoubleDifferencePseudorangeFactorArm(gtsam::Key poseKey, gtsam::Key ifbKey,
+  DoubleDifferencePseudorangeFactorArm(gtsam::Key poseKey, gtsam::Key biasKey,
                          double prRovRef, double prBaseRef,
                          double prRovTarget, double prBaseTarget,
-                         double deltaChannel,
+                         double biasScale,
                          const gtsam::Point3& satRefRov, const gtsam::Point3& satTargetRov,
                          const gtsam::Point3& satRefBase, const gtsam::Point3& satTargetBase,
                          const gtsam::Point3& basePos, const gtsam::Point3& leverArm,
                          const gtsam::Pose3& ecef_T_nav,
                          const gtsam::noiseModel::Base* model);
   gtsam::Vector evaluateError(const gtsam::Pose3& pose) const;
-  gtsam::Vector evaluateErrorWithIfb(const gtsam::Pose3& pose, double ifb) const;
-  double deltaChannel() const;
+  gtsam::Vector evaluateErrorWithBias(const gtsam::Pose3& pose, double bias) const;
+  double biasScale() const;
   const gtsam::Point3& leverArm() const;
   void serialize() const;
 };

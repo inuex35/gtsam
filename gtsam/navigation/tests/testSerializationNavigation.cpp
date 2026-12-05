@@ -560,7 +560,7 @@ TEST(DoubleDifferencePseudorangeFactorArm, Serialization) {
 }
 
 /* ************************************************************************* */
-TEST(DoubleDifferencePseudorangeFactor, SerializationWithIfb) {
+TEST(DoubleDifferencePseudorangeFactor, SerializationWithBias) {
   DoubleDifferencePseudorangeFactor f(0, 1, kPr, kPr + 1, kPr + 2, kPr + 3,
                                     -4.0, kSat1, kSat2, kSat3, kSat4, kBase,
                                     kGnss);
@@ -570,7 +570,7 @@ TEST(DoubleDifferencePseudorangeFactor, SerializationWithIfb) {
 }
 
 /* ************************************************************************* */
-TEST(DoubleDifferencePseudorangeFactorArm, SerializationWithIfb) {
+TEST(DoubleDifferencePseudorangeFactorArm, SerializationWithBias) {
   DoubleDifferencePseudorangeFactorArm f(0, 1, kPr, kPr + 1, kPr + 2, kPr + 3,
                                        3.0, kSat1, kSat2, kSat3, kSat4, kBase,
                                        kLever, kGnss);

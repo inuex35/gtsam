@@ -650,7 +650,7 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
   typedef NoiseModelFactor Base;
 
   gnss::DoubleDifferenceData dd_;  ///< Shared DD observation/geometry data.
-  double deltaChannel_ = 0.0;      ///< FDMA channel diff (e.g. chRef - chTarget).
+  double biasScale_ = 0.0;         ///< Optional linear bias scale (e.g. FDMA dCh or 1.0).
 
  public:
   typedef std::shared_ptr<DoubleDifferencePseudorangeFactor> shared_ptr;
@@ -683,14 +683,17 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
   /**
-   * Overload with GLONASS FDMA inter-frequency code bias (IFB) slope estimation:
-   *   error = ddModel(pos) + deltaChannel * ifb - ddObserved
+   * Overload with an optional linear bias term:
+   *   error = ddModel(pos) + biasScale * bias - ddObserved
+   * For example, biasScale = chRef - chTarget models GLONASS FDMA code IFB
+   * slope [m/ch], while biasScale = 1.0 models an inter-system or per-channel
+   * bias [m].
    */
   DoubleDifferencePseudorangeFactor(
-      Key positionKey, Key ifbKey,
+      Key positionKey, Key biasKey,
       double prRovRef, double prBaseRef,
       double prRovTarget, double prBaseTarget,
-      double deltaChannel,
+      double biasScale,
       const Point3& satRefRov, const Point3& satTargetRov,
       const Point3& satRefBase, const Point3& satTargetBase,
       const Point3& basePos,
@@ -716,15 +719,16 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
 
   Vector evaluateError(const Point3& pos, OptionalMatrixType H) const;
 
-  Vector evaluateErrorWithIfb(const Point3& pos, double ifb) const {
-    return evaluateErrorWithIfb(pos, ifb, OptionalNone, OptionalNone);
+  Vector evaluateErrorWithBias(const Point3& pos, double bias) const {
+    return evaluateErrorWithBias(pos, bias, OptionalNone, OptionalNone);
   }
 
-  Vector evaluateErrorWithIfb(const Point3& pos, double ifb,
-                              OptionalMatrixType H_pos,
-                              OptionalMatrixType H_ifb) const;
+  Vector evaluateErrorWithBias(const Point3& pos, double bias,
+                               OptionalMatrixType H_pos,
+                               OptionalMatrixType H_bias) const;
 
-  inline double deltaChannel() const { return deltaChannel_; }
+  inline Key key1() const { return keys_.at(0); }
+  inline double biasScale() const { return biasScale_; }
 
  private:
 #if GTSAM_ENABLE_BOOST_SERIALIZATION
@@ -736,7 +740,7 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactor
     ar& boost::serialization::make_nvp("prBaseRef_", dd_.baseRef);
     ar& boost::serialization::make_nvp("prRovTarget_", dd_.rovTarget);
     ar& boost::serialization::make_nvp("prBaseTarget_", dd_.baseTarget);
-    ar& boost::serialization::make_nvp("deltaChannel_", deltaChannel_);
+    ar& boost::serialization::make_nvp("biasScale_", biasScale_);
     ar& boost::serialization::make_nvp("satRefRov_", dd_.satRefRov);
     ar& boost::serialization::make_nvp("satTargetRov_", dd_.satTargetRov);
     ar& boost::serialization::make_nvp("satRefBase_", dd_.satRefBase);
@@ -764,7 +768,7 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
   typedef NoiseModelFactor Base;
 
   gnss::DoubleDifferenceData dd_;
-  double deltaChannel_ = 0.0;
+  double biasScale_ = 0.0;
   gnss::LeverArm arm_;
 
  public:
@@ -795,20 +799,20 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
   DoubleDifferencePseudorangeFactorArm(
-      Key poseKey, Key ifbKey,
+      Key poseKey, Key biasKey,
       double prRovRef, double prBaseRef,
       double prRovTarget, double prBaseTarget,
-      double deltaChannel,
+      double biasScale,
       const Point3& satRefRov, const Point3& satTargetRov,
       const Point3& satRefBase, const Point3& satTargetBase,
       const Point3& basePos, const Point3& leverArm,
       const SharedNoiseModel& model = noiseModel::Unit::Create(1));
 
   DoubleDifferencePseudorangeFactorArm(
-      Key poseKey, Key ifbKey,
+      Key poseKey, Key biasKey,
       double prRovRef, double prBaseRef,
       double prRovTarget, double prBaseTarget,
-      double deltaChannel,
+      double biasScale,
       const Point3& satRefRov, const Point3& satTargetRov,
       const Point3& satRefBase, const Point3& satTargetBase,
       const Point3& basePos, const Point3& leverArm,
@@ -835,15 +839,16 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
 
   Vector evaluateError(const Pose3& pose, OptionalMatrixType H_pose) const;
 
-  Vector evaluateErrorWithIfb(const Pose3& pose, double ifb) const {
-    return evaluateErrorWithIfb(pose, ifb, OptionalNone, OptionalNone);
+  Vector evaluateErrorWithBias(const Pose3& pose, double bias) const {
+    return evaluateErrorWithBias(pose, bias, OptionalNone, OptionalNone);
   }
 
-  Vector evaluateErrorWithIfb(const Pose3& pose, double ifb,
-                              OptionalMatrixType H_pose,
-                              OptionalMatrixType H_ifb) const;
+  Vector evaluateErrorWithBias(const Pose3& pose, double bias,
+                               OptionalMatrixType H_pose,
+                               OptionalMatrixType H_bias) const;
 
-  inline double deltaChannel() const { return deltaChannel_; }
+  inline Key key1() const { return keys_.at(0); }
+  inline double biasScale() const { return biasScale_; }
   inline const Point3& leverArm() const { return arm_.b; }
   inline const std::optional<Pose3>& ecefTnav() const { return arm_.ecef_T_nav; }
 
@@ -857,7 +862,7 @@ class GTSAM_EXPORT DoubleDifferencePseudorangeFactorArm
     ar& boost::serialization::make_nvp("prBaseRef_", dd_.baseRef);
     ar& boost::serialization::make_nvp("prRovTarget_", dd_.rovTarget);
     ar& boost::serialization::make_nvp("prBaseTarget_", dd_.baseTarget);
-    ar& boost::serialization::make_nvp("deltaChannel_", deltaChannel_);
+    ar& boost::serialization::make_nvp("biasScale_", biasScale_);
     ar& boost::serialization::make_nvp("satRefRov_", dd_.satRefRov);
     ar& boost::serialization::make_nvp("satTargetRov_", dd_.satTargetRov);
     ar& boost::serialization::make_nvp("satRefBase_", dd_.satRefBase);
