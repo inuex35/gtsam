@@ -448,15 +448,30 @@ DoubleDifferencePseudorangeFactor::DoubleDifferencePseudorangeFactor(
     const Point3& satRefRov, const Point3& satTargetRov,
     const Point3& satRefBase, const Point3& satTargetBase,
     const Point3& basePos, const SharedNoiseModel& model)
-    : Base(model, positionKey),
+    : Base(model, KeyVector{positionKey}),
       dd_{prRovRef, prBaseRef, prRovTarget, prBaseTarget,
           satRefRov, satTargetRov, satRefBase, satTargetBase, basePos} {}
+
+//***************************************************************************
+DoubleDifferencePseudorangeFactor::DoubleDifferencePseudorangeFactor(
+    const Key positionKey, const Key ifbKey, const double prRovRef,
+    const double prBaseRef, const double prRovTarget, const double prBaseTarget,
+    const double deltaChannel, const Point3& satRefRov,
+    const Point3& satTargetRov, const Point3& satRefBase,
+    const Point3& satTargetBase, const Point3& basePos,
+    const SharedNoiseModel& model)
+    : Base(model, KeyVector{positionKey, ifbKey}),
+      dd_{prRovRef, prBaseRef, prRovTarget, prBaseTarget,
+          satRefRov, satTargetRov, satRefBase, satTargetBase, basePos},
+      deltaChannel_(deltaChannel) {}
 
 //***************************************************************************
 void DoubleDifferencePseudorangeFactor::print(
     const std::string& s, const KeyFormatter& keyFormatter) const {
   std::cout << (s.empty() ? "" : s + " ")
-            << "DoubleDifferencePseudorangeFactor\n";
+            << "DoubleDifferencePseudorangeFactor";
+  if (keys_.size() == 2) std::cout << "(dCh=" << deltaChannel_ << ")";
+  std::cout << "\n";
   Base::print("", keyFormatter);
 }
 
@@ -464,7 +479,27 @@ void DoubleDifferencePseudorangeFactor::print(
 bool DoubleDifferencePseudorangeFactor::equals(const NonlinearFactor& expected,
                                                double tol) const {
   const This* e = dynamic_cast<const This*>(&expected);
-  return e != nullptr && Base::equals(*e, tol) && dd_.equals(e->dd_, tol);
+  return e != nullptr && Base::equals(*e, tol) && dd_.equals(e->dd_, tol) &&
+         std::abs(deltaChannel_ - e->deltaChannel_) <= tol;
+}
+
+//***************************************************************************
+Vector DoubleDifferencePseudorangeFactor::unwhitenedError(
+    const Values& x, OptionalMatrixVecType H) const {
+  const Point3& pos = x.at<Point3>(keys_[0]);
+  if (keys_.size() == 2) {
+    const double ifb = x.at<double>(keys_[1]);
+    if (H) {
+      H->resize(2);
+      return evaluateErrorWithIfb(pos, ifb, &(*H)[0], &(*H)[1]);
+    }
+    return evaluateErrorWithIfb(pos, ifb);
+  }
+  if (H) {
+    H->resize(1);
+    return evaluateError(pos, &(*H)[0]);
+  }
+  return evaluateError(pos);
 }
 
 //***************************************************************************
@@ -478,6 +513,18 @@ Vector DoubleDifferencePseudorangeFactor::evaluateError(
 }
 
 //***************************************************************************
+Vector DoubleDifferencePseudorangeFactor::evaluateErrorWithIfb(
+    const Point3& pos, const double ifb, OptionalMatrixType H_pos,
+    OptionalMatrixType H_ifb) const {
+  Matrix13 H_p;
+  const double ddModel = dd_.model(pos, H_pos ? &H_p : nullptr);
+  const double error = ddModel + deltaChannel_ * ifb - dd_.observed();
+  if (H_pos) *H_pos = H_p;
+  if (H_ifb) *H_ifb = Matrix11::Constant(deltaChannel_);
+  return Vector1(error);
+}
+
+//***************************************************************************
 DoubleDifferencePseudorangeFactorArm::DoubleDifferencePseudorangeFactorArm(
     const Key poseKey, const double prRovRef, const double prBaseRef,
     const double prRovTarget, const double prBaseTarget,
@@ -485,7 +532,7 @@ DoubleDifferencePseudorangeFactorArm::DoubleDifferencePseudorangeFactorArm(
     const Point3& satRefBase, const Point3& satTargetBase,
     const Point3& basePos, const Point3& leverArm,
     const SharedNoiseModel& model)
-    : Base(model, poseKey),
+    : Base(model, KeyVector{poseKey}),
       dd_{prRovRef, prBaseRef, prRovTarget, prBaseTarget,
           satRefRov, satTargetRov, satRefBase, satTargetBase, basePos},
       arm_(leverArm) {}
@@ -498,16 +545,46 @@ DoubleDifferencePseudorangeFactorArm::DoubleDifferencePseudorangeFactorArm(
     const Point3& satRefBase, const Point3& satTargetBase,
     const Point3& basePos, const Point3& leverArm, const Pose3& ecef_T_nav,
     const SharedNoiseModel& model)
-    : Base(model, poseKey),
+    : Base(model, KeyVector{poseKey}),
       dd_{prRovRef, prBaseRef, prRovTarget, prBaseTarget,
           satRefRov, satTargetRov, satRefBase, satTargetBase, basePos},
+      arm_(leverArm, ecef_T_nav) {}
+
+//***************************************************************************
+DoubleDifferencePseudorangeFactorArm::DoubleDifferencePseudorangeFactorArm(
+    const Key poseKey, const Key ifbKey, const double prRovRef,
+    const double prBaseRef, const double prRovTarget, const double prBaseTarget,
+    const double deltaChannel, const Point3& satRefRov,
+    const Point3& satTargetRov, const Point3& satRefBase,
+    const Point3& satTargetBase, const Point3& basePos, const Point3& leverArm,
+    const SharedNoiseModel& model)
+    : Base(model, KeyVector{poseKey, ifbKey}),
+      dd_{prRovRef, prBaseRef, prRovTarget, prBaseTarget,
+          satRefRov, satTargetRov, satRefBase, satTargetBase, basePos},
+      deltaChannel_(deltaChannel),
+      arm_(leverArm) {}
+
+//***************************************************************************
+DoubleDifferencePseudorangeFactorArm::DoubleDifferencePseudorangeFactorArm(
+    const Key poseKey, const Key ifbKey, const double prRovRef,
+    const double prBaseRef, const double prRovTarget, const double prBaseTarget,
+    const double deltaChannel, const Point3& satRefRov,
+    const Point3& satTargetRov, const Point3& satRefBase,
+    const Point3& satTargetBase, const Point3& basePos, const Point3& leverArm,
+    const Pose3& ecef_T_nav, const SharedNoiseModel& model)
+    : Base(model, KeyVector{poseKey, ifbKey}),
+      dd_{prRovRef, prBaseRef, prRovTarget, prBaseTarget,
+          satRefRov, satTargetRov, satRefBase, satTargetBase, basePos},
+      deltaChannel_(deltaChannel),
       arm_(leverArm, ecef_T_nav) {}
 
 //***************************************************************************
 void DoubleDifferencePseudorangeFactorArm::print(
     const std::string& s, const KeyFormatter& keyFormatter) const {
   std::cout << (s.empty() ? "" : s + " ")
-            << "DoubleDifferencePseudorangeFactorArm\n";
+            << "DoubleDifferencePseudorangeFactorArm";
+  if (keys_.size() == 2) std::cout << "(dCh=" << deltaChannel_ << ")";
+  std::cout << "\n";
   Base::print("", keyFormatter);
 }
 
@@ -516,7 +593,27 @@ bool DoubleDifferencePseudorangeFactorArm::equals(
     const NonlinearFactor& expected, double tol) const {
   const This* e = dynamic_cast<const This*>(&expected);
   return e != nullptr && Base::equals(*e, tol) && dd_.equals(e->dd_, tol) &&
+         std::abs(deltaChannel_ - e->deltaChannel_) <= tol &&
          arm_.equals(e->arm_, tol);
+}
+
+//***************************************************************************
+Vector DoubleDifferencePseudorangeFactorArm::unwhitenedError(
+    const Values& x, OptionalMatrixVecType H) const {
+  const Pose3& pose = x.at<Pose3>(keys_[0]);
+  if (keys_.size() == 2) {
+    const double ifb = x.at<double>(keys_[1]);
+    if (H) {
+      H->resize(2);
+      return evaluateErrorWithIfb(pose, ifb, &(*H)[0], &(*H)[1]);
+    }
+    return evaluateErrorWithIfb(pose, ifb);
+  }
+  if (H) {
+    H->resize(1);
+    return evaluateError(pose, &(*H)[0]);
+  }
+  return evaluateError(pose);
 }
 
 //***************************************************************************
@@ -532,6 +629,24 @@ Vector DoubleDifferencePseudorangeFactorArm::evaluateError(
   const double error = ddModel - dd_.observed();
 
   if (H_pose) *H_pose = arm_.antennaPoseJacobian(H_antenna, frame);
+  return Vector1(error);
+}
+
+//***************************************************************************
+Vector DoubleDifferencePseudorangeFactorArm::evaluateErrorWithIfb(
+    const Pose3& pose, const double ifb, OptionalMatrixType H_pose,
+    OptionalMatrixType H_ifb) const {
+  gnss::LeverArm::PoseFrame frame;
+  const Point3 antennaPos =
+      arm_.antennaPosition(pose, H_pose ? &frame : nullptr);
+
+  Matrix13 H_antenna;
+  const double ddModel =
+      dd_.model(antennaPos, H_pose ? &H_antenna : nullptr);
+  const double error = ddModel + deltaChannel_ * ifb - dd_.observed();
+
+  if (H_pose) *H_pose = arm_.antennaPoseJacobian(H_antenna, frame);
+  if (H_ifb) *H_ifb = Matrix11::Constant(deltaChannel_);
   return Vector1(error);
 }
 

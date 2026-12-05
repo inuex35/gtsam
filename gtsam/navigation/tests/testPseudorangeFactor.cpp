@@ -797,6 +797,49 @@ TEST(TestDoubleDifferencePseudorangeFactorArm, equals) {
 }
 
 // *************************************************************************
+// DoubleDifferencePseudorangeIfbFactor tests
+// *************************************************************************
+TEST(TestDoubleDifferencePseudorangeFactor, WithIfbZeroErrorAndJacobians) {
+  const double rRovRef = geodistRange(dd::kSatRefRov, dd::kTruePos);
+  const double rRovTarget = geodistRange(dd::kSatTargetRov, dd::kTruePos);
+  const double rBaseRef = geodistRange(dd::kSatRefBase, dd::kBasePos);
+  const double rBaseTarget = geodistRange(dd::kSatTargetBase, dd::kBasePos);
+
+  const double ddModel = (rRovRef - rBaseRef) - (rRovTarget - rBaseTarget);
+  const double deltaCh = -5.0;
+  const double trueIfb = 0.25;
+  const double ddObs = ddModel + deltaCh * trueIfb;
+
+  const auto factor = DoubleDifferencePseudorangeFactor(
+      Key(0), Key(1), ddObs + 1000.0, 1000.0, 500.0, 500.0, deltaCh,
+      dd::kSatRefRov, dd::kSatTargetRov, dd::kSatRefBase, dd::kSatTargetBase,
+      dd::kBasePos);
+
+  const double error = factor.evaluateErrorWithIfb(dd::kTruePos, trueIfb)[0];
+  EXPECT_DOUBLES_EQUAL(0.0, error, 1e-4);
+
+  Values values;
+  values.insert(Key(0), dd::kTruePos);
+  values.insert(Key(1), trueIfb);
+  EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-3, 1e-5);
+}
+
+// *************************************************************************
+TEST(TestDoubleDifferencePseudorangeFactorArm, WithIfbJacobians) {
+  const Point3 leverArm(0.1, 0.0, -0.5);
+  const Pose3 ecef_T_nav = tokyo::ecefTnav();
+  const auto factor = DoubleDifferencePseudorangeFactorArm(
+      Key(0), Key(1), 25000000.0, 24999500.0, 22000000.0, 21999800.0, 3.0,
+      dd::kSatRefRov, dd::kSatTargetRov, dd::kSatRefBase, dd::kSatTargetBase,
+      dd::kBasePos, leverArm, ecef_T_nav);
+
+  Values values;
+  values.insert(Key(0), Pose3(Rot3::RzRyRx(0.1, 0.2, 0.3), dd::kTruePos));
+  values.insert(Key(1), -0.15);
+  EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-3, 1e-5);
+}
+
+// *************************************************************************
 int main() {
   TestResult tr;
   return TestRegistry::runAllTests(tr);

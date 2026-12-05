@@ -560,6 +560,26 @@ TEST(DoubleDifferencePseudorangeFactorArm, Serialization) {
 }
 
 /* ************************************************************************* */
+TEST(DoubleDifferencePseudorangeFactor, SerializationWithIfb) {
+  DoubleDifferencePseudorangeFactor f(0, 1, kPr, kPr + 1, kPr + 2, kPr + 3,
+                                    -4.0, kSat1, kSat2, kSat3, kSat4, kBase,
+                                    kGnss);
+  EXPECT(equalsObj(f));
+  EXPECT(equalsXML(f));
+  EXPECT(equalsBinary(f));
+}
+
+/* ************************************************************************* */
+TEST(DoubleDifferencePseudorangeFactorArm, SerializationWithIfb) {
+  DoubleDifferencePseudorangeFactorArm f(0, 1, kPr, kPr + 1, kPr + 2, kPr + 3,
+                                       3.0, kSat1, kSat2, kSat3, kSat4, kBase,
+                                       kLever, kGnss);
+  EXPECT(equalsObj(f));
+  EXPECT(equalsXML(f));
+  EXPECT(equalsBinary(f));
+}
+
+/* ************************************************************************* */
 TEST(CarrierPhaseFactor, Serialization) {
   CarrierPhaseFactor f(0, 1, 2, kPr, kSat1, 1e-4, kGnss);
   EXPECT(equalsObj(f));
