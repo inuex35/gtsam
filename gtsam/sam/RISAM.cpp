@@ -68,14 +68,142 @@ RISAM::UpdateResult RISAM::update(
   // If we have converged update muInits based on status
   if (params_.incrementOutlierMu) incrementMuInits();
 
+  // Keep RISAM's variableIndex_ synced when iSAM2 removes unused keys.
+  if (!result.isam2Result.unusedKeys.empty()) {
+    KeySet indexedUnusedKeys;
+    for (Key key : result.isam2Result.unusedKeys) {
+      if (variableIndex_.find(key) != variableIndex_.end()) {
+        indexedUnusedKeys.insert(key);
+      }
+    }
+    if (!indexedUnusedKeys.empty()) {
+      variableIndex_.removeUnusedVariables(indexedUnusedKeys.begin(),
+                                           indexedUnusedKeys.end());
+    }
+  }
+
   return result;
 }
 
 /* ************************************************************************* */
-Values RISAM::calculateEstimate() { return solver_->calculateEstimate(); }
+Values RISAM::calculateEstimate() const { return solver_->calculateEstimate(); }
 
 /* ************************************************************************* */
-std::set<size_t> RISAM::getOutliers(double chiSquaredOutlierThreshold) {
+Values RISAM::calculateEstimate(const KeyVector& keys) const {
+  return solver_->calculateEstimate(keys);
+}
+
+/* ************************************************************************* */
+bool RISAM::equals(const RISAM& other, double tol) const {
+  if (!solver_->equals(*other.solver_, tol)) return false;
+  if (mu_.size() != other.mu_.size() ||
+      muInits_.size() != other.muInits_.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < mu_.size(); ++i) {
+    if (static_cast<bool>(mu_[i]) != static_cast<bool>(other.mu_[i])) {
+      return false;
+    }
+    if (mu_[i] && std::abs(*mu_[i] - *other.mu_[i]) > tol) {
+      return false;
+    }
+    if (static_cast<bool>(muInits_[i]) !=
+        static_cast<bool>(other.muInits_[i])) {
+      return false;
+    }
+    if (muInits_[i] && std::abs(*muInits_[i] - *other.muInits_[i]) > tol) {
+      return false;
+    }
+  }
+  return factorsToCheckStatus_ == other.factorsToCheckStatus_;
+}
+
+/* ************************************************************************* */
+void RISAM::removeVariables(const KeySet& unusedKeys) {
+  solver_->removeVariables(unusedKeys);
+  KeySet indexedUnusedKeys;
+  for (Key key : unusedKeys) {
+    if (variableIndex_.find(key) != variableIndex_.end()) {
+      indexedUnusedKeys.insert(key);
+    }
+  }
+  if (!indexedUnusedKeys.empty()) {
+    variableIndex_.removeUnusedVariables(indexedUnusedKeys.begin(),
+                                         indexedUnusedKeys.end());
+  }
+}
+
+/* ************************************************************************* */
+void RISAM::marginalizeLeaves(const FastList<Key>& leafKeys,
+                              FactorIndices* marginalFactorsIndices,
+                              FactorIndices* deletedFactorsIndices) {
+  FactorIndices localMarginalIndices;
+  FactorIndices localDeletedIndices;
+  solver_->marginalizeLeaves(leafKeys, &localMarginalIndices,
+                             &localDeletedIndices);
+
+  NonlinearFactorGraph removedFactors;
+  removedFactors.reserve(localDeletedIndices.size());
+  for (const auto fidx : localDeletedIndices) {
+    removedFactors.push_back(factors_.at(fidx));
+    factors_.remove(fidx);
+    factorsToCheckStatus_.erase(fidx);
+    mu_.at(fidx).reset();
+    muInits_.at(fidx).reset();
+  }
+  variableIndex_.remove(localDeletedIndices.begin(),
+                        localDeletedIndices.end(), removedFactors);
+
+  KeySet indexedLeafKeys;
+  for (Key key : leafKeys) {
+    if (variableIndex_.find(key) != variableIndex_.end()) {
+      indexedLeafKeys.insert(key);
+    }
+  }
+  if (!indexedLeafKeys.empty()) {
+    variableIndex_.removeUnusedVariables(indexedLeafKeys.begin(),
+                                         indexedLeafKeys.end());
+  }
+
+  const size_t solverFactorsSize = solver_->getFactorsUnsafe().size();
+  if (factors_.size() < solverFactorsSize) {
+    factors_.resize(solverFactorsSize);
+  }
+  if (mu_.size() < solverFactorsSize) {
+    mu_.resize(solverFactorsSize);
+    muInits_.resize(solverFactorsSize);
+  }
+
+  NonlinearFactorGraph addedMarginals;
+  addedMarginals.reserve(localMarginalIndices.size());
+  for (const auto fidx : localMarginalIndices) {
+    auto factor = solver_->getFactorsUnsafe().at(fidx);
+    factors_.replace(fidx, factor);
+    mu_[fidx] = std::make_shared<double>(0.0);
+    muInits_[fidx] = std::make_shared<double>(0.0);
+    addedMarginals.push_back(factor);
+  }
+  variableIndex_.augment(addedMarginals, localMarginalIndices);
+
+  if (marginalFactorsIndices) {
+    *marginalFactorsIndices = std::move(localMarginalIndices);
+  }
+  if (deletedFactorsIndices) {
+    *deletedFactorsIndices = std::move(localDeletedIndices);
+  }
+}
+
+/* ************************************************************************* */
+std::pair<FactorIndices, FactorIndices> RISAM::marginalizeLeavesWithIndices(
+    const FastList<Key>& leafKeys) {
+  FactorIndices marginalIndices;
+  FactorIndices deletedIndices;
+  marginalizeLeaves(leafKeys, &marginalIndices, &deletedIndices);
+  return std::make_pair(std::move(marginalIndices), std::move(deletedIndices));
+}
+
+/* ************************************************************************* */
+std::set<size_t> RISAM::getOutliers(double chiSquaredOutlierThreshold) const {
   std::set<size_t> outlierFactors;
   Values currentEstimate = solver_->calculateEstimate();
 
@@ -111,17 +239,37 @@ RISAM::UpdateResult RISAM::updateRobust(
   result.isam2Result = solver_->update(newFactors, newTheta, initParams);
   solver_->calculateEstimate();  // force back-substitution
 
+  // Preserve ordering constraints across GNC and extra iterations, filtering
+  // out any keys that became unused during the initial update.
+  std::optional<FastMap<Key, int>> internalConstrainedKeys;
+  if (updateParams.constrainedKeys && !updateParams.constrainedKeys->empty()) {
+    FastMap<Key, int> filtered = *updateParams.constrainedKeys;
+    for (Key unusedKey : result.isam2Result.unusedKeys) {
+      filtered.erase(unusedKey);
+    }
+    if (!filtered.empty()) {
+      internalConstrainedKeys = std::move(filtered);
+    }
+  }
+
   // Update count used for some convexity graduation schedules
   std::map<FactorIndex, size_t> muUpdateCount;
   for (auto& fidx : convexFactors) muUpdateCount[fidx] = 0;
   /// Update until all convex factors have converged
   while (convexFactors.size() > 0) {
-    convexFactors = runRobustIteration(convexFactors, muUpdateCount);
+    convexFactors =
+        runRobustIteration(convexFactors, muUpdateCount, internalConstrainedKeys);
   }
 
   // Orig RISAM performed 1 extra iteration for better convergence
   for (size_t i = 0; i < params_.numberExtraIterations; i++) {
-    solver_->update();
+    if (internalConstrainedKeys) {
+      ISAM2UpdateParams extraParams;
+      extraParams.constrainedKeys = internalConstrainedKeys;
+      solver_->update({}, {}, extraParams);
+    } else {
+      solver_->update();
+    }
     solver_->calculateEstimate();  // force back-substitution
   }
 
@@ -131,7 +279,8 @@ RISAM::UpdateResult RISAM::updateRobust(
 /* ************************************************************************* */
 FactorIndices RISAM::runRobustIteration(
     const FactorIndices& convexFactors,
-    std::map<FactorIndex, size_t>& muUpdateCount) {
+    std::map<FactorIndex, size_t>& muUpdateCount,
+    const std::optional<FastMap<Key, int>>& constrainedKeys) {
   // Get the current solution
   Values currentEstimate = solver_->calculateEstimate();
 
@@ -143,7 +292,8 @@ FactorIndices RISAM::runRobustIteration(
 
   // Run the Update, re-eliminating the subproblem defined at this time-step
   ISAM2UpdateParams internalParams;
-  internalParams.constrainedKeys = FastMap<Key, int>();  // force no constraints
+  internalParams.constrainedKeys =
+      constrainedKeys ? constrainedKeys : FastMap<Key, int>();
   internalParams.extraReelimKeys = convexKeys;
   solver_->update({}, {}, internalParams);
   solver_->calculateEstimate();  // force back-substitution

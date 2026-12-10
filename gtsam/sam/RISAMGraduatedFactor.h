@@ -205,4 +205,126 @@ class GenericGraduatedFactor : public FACTOR_TYPE, public GraduatedFactor {
   }
   /// @}
 };
+
+/**
+ * @brief Graduated factor wrapping an arbitrary runtime NonlinearFactor.
+ * Useful when the underlying factor type is not known at compile time (e.g.
+ * from Python or dynamic factor graphs).
+ */
+class GTSAM_EXPORT GraduatedNonlinearFactor : public NonlinearFactor,
+                                              public GraduatedFactor {
+ public:
+  typedef std::shared_ptr<GraduatedNonlinearFactor> shared_ptr;
+
+ private:
+  NonlinearFactor::shared_ptr factor_;
+
+ public:
+  /** @brief Construct from a NonlinearFactor, robust loss, and scheduler. */
+  GraduatedNonlinearFactor(
+      const NonlinearFactor::shared_ptr& factor,
+      const RobustLoss::shared_ptr& loss,
+      const GraduationScheduler::shared_ptr& scheduler =
+          std::make_shared<GraduationScheduler>())
+      : NonlinearFactor(factor ? factor->keys() : KeyVector()),
+        GraduatedFactor(loss, scheduler),
+        factor_(factor) {
+    if (!factor_) {
+      throw std::invalid_argument(
+          "GraduatedNonlinearFactor: factor must not be null.");
+    }
+  }
+
+  /// @brief Copy constructor preserving mu and deep-cloning the wrapped factor.
+  GraduatedNonlinearFactor(const GraduatedNonlinearFactor& other)
+      : NonlinearFactor(other),
+        GraduatedFactor(other),
+        factor_(other.factor_->clone()) {}
+
+  /// @brief Makes a deep copy of the factor.
+  NonlinearFactor::shared_ptr clone() const override {
+    return std::make_shared<GraduatedNonlinearFactor>(*this);
+  }
+
+  /// @brief Returns the dimension of the wrapped factor.
+  size_t dim() const override { return factor_->dim(); }
+
+  /// @brief Returns whether the wrapped factor is active.
+  bool active(const Values& c) const override { return factor_->active(c); }
+
+  /// @brief Print the factor.
+  void print(const std::string& s = "",
+             const KeyFormatter& keyFormatter =
+                 DefaultKeyFormatter) const override {
+    factor_->print(s + "GraduatedNonlinearFactor: ", keyFormatter);
+  }
+
+  /// @brief Check equality with another NonlinearFactor.
+  bool equals(const NonlinearFactor& expected,
+              double tol = 1e-9) const override {
+    const auto* other =
+        dynamic_cast<const GraduatedNonlinearFactor*>(&expected);
+    return other != nullptr && factor_->equals(*other->factor_, tol);
+  }
+
+  /// @brief Linearize the factor using the convexification parameter mu.
+  GaussianFactor::shared_ptr linearizeGraduated(
+      const Values& currentEstimate) const override {
+    const double r = this->residual(currentEstimate);
+    auto whitenedLinearSystem = factor_->linearize(currentEstimate);
+    auto [A, b] = whitenedLinearSystem->jacobian();
+    const size_t outputDim = b.size();
+
+    auto keys = whitenedLinearSystem->keys();
+    std::vector<Matrix> Ablocks;
+    size_t indexStart = 0;
+    for (const auto& key : keys) {
+      const size_t d = currentEstimate.at(key).dim();
+      Ablocks.push_back(A.block(0, indexStart, outputDim, d));
+      indexStart += d;
+    }
+
+    const double sqrtWeight =
+        std::sqrt(robustLoss_->graduatedWeight(r, *mu_));
+    for (Matrix& Aj : Ablocks) {
+      Aj *= sqrtWeight;
+    }
+    b *= sqrtWeight;
+
+    FastMap<Key, Matrix> AblockMap;
+    for (size_t i = 0; i < Ablocks.size(); i++) {
+      AblockMap[keys[i]] = Ablocks[i];
+    }
+    return std::make_shared<JacobianFactor>(AblockMap, b);
+  }
+
+  /// @brief Linearize the system.
+  GaussianFactor::shared_ptr linearize(
+      const Values& currentEstimate) const override {
+    return linearizeGraduated(currentEstimate);
+  }
+
+  /// @brief Returns the graduated robust loss \rho_\mu(r).
+  double error(const Values& values) const override {
+    return robustLoss(values);
+  }
+
+  /// @brief Returns the residual of the wrapped factor.
+  double residual(const Values& currentEstimate) const override {
+    return std::sqrt(2.0 * factor_->error(currentEstimate));
+  }
+
+  /// @brief Returns the graduated robust loss \rho_\mu(r).
+  double robustLoss(const Values& currentEstimate) const override {
+    return robustLoss_->graduatedLoss(residual(currentEstimate), *mu_);
+  }
+
+  /// @brief Copies the wrapped factor without graduated loss or scheduler.
+  NonlinearFactor::shared_ptr cloneUngraduated() const override {
+    return factor_->clone();
+  }
+
+  /// @brief Returns the wrapped NonlinearFactor.
+  NonlinearFactor::shared_ptr factor() const { return factor_; }
+};
 }  // namespace gtsam

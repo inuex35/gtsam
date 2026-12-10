@@ -136,7 +136,7 @@ class GTSAM_EXPORT RISAM {
    * params.isam2Params.
    * @param params: The configuration parameters for this instance of riSAM.
    */
-  RISAM(const Parameters& params) : params_(params) {
+  explicit RISAM(const Parameters& params = Parameters()) : params_(params) {
     /** Override user preferences for iSAM2 params
      * To ensure that we update the current estimated theta_ after each
      * intermediate GNC iteration we must use relinearizeSkip = 1 so that we
@@ -182,7 +182,58 @@ class GTSAM_EXPORT RISAM {
                       const ISAM2UpdateParams& updateParams);
 
   /// @brief Returns the current estimate from the solver.
-  Values calculateEstimate();
+  Values calculateEstimate() const;
+
+  /// @brief Returns estimates for a set of variables only, one retract per key.
+  Values calculateEstimate(const KeyVector& keys) const;
+
+  /// @brief Returns an estimate for a single variable.
+  template <class VALUE>
+  VALUE calculateEstimate(Key key) const {
+    return solver_->calculateEstimate<VALUE>(key);
+  }
+
+  /// @brief Returns true if a value exists for the given key.
+  bool valueExists(Key key) const { return solver_->valueExists(key); }
+
+  /// @brief Returns the variable index for the underlying system.
+  const VariableIndex& getVariableIndex() const { return variableIndex_; }
+
+  /// @brief Returns the current linearization point from the solver.
+  const Values& getLinearizationPoint() const {
+    return solver_->getLinearizationPoint();
+  }
+
+  /// @brief Returns the current linear delta from the solver.
+  const VectorValues& getDelta() const { return solver_->getDelta(); }
+
+  /// @brief Calculates marginal covariance on the given variable.
+  Matrix marginalCovariance(Key key) const {
+    return solver_->marginalCovariance(key);
+  }
+
+  /// @brief Returns the RISAM parameters.
+  const Parameters& params() const { return params_; }
+
+  /// @brief Returns the underlying iSAM2 solver.
+  const ISAM2& getISAM2() const { return *solver_; }
+
+  /// @brief Checks if two RISAM objects are equal.
+  bool equals(const RISAM& other, double tol = 1e-9) const;
+
+  /// @brief Removes unused variables from the underlying solver and index.
+  void removeVariables(const KeySet& unusedKeys);
+
+  /// @brief Marginalizes out leaves from the underlying Bayes tree and
+  /// updates RISAM's internal factor graph and variable index.
+  void marginalizeLeaves(const FastList<Key>& leafKeys,
+                         FactorIndices* marginalFactorsIndices = nullptr,
+                         FactorIndices* deletedFactorsIndices = nullptr);
+
+  /// @brief Marginalizes out leaves and returns {marginalIndices,
+  /// deletedIndices} (for Python/MATLAB wrappers).
+  std::pair<FactorIndices, FactorIndices> marginalizeLeavesWithIndices(
+      const FastList<Key>& leafKeys);
 
   /// @brief Returns the underlying factors of the system.
   const NonlinearFactorGraph& getFactorsUnsafe() const { return factors_; }
@@ -194,7 +245,7 @@ class GTSAM_EXPORT RISAM {
    * define outliers. WARN: Potentially slow since we iterate over all factors.
    * @returns The set of factors that are considered outliers by RISAM.
    */
-  std::set<size_t> getOutliers(double chiSquaredOutlierThreshold);
+  std::set<size_t> getOutliers(double chiSquaredOutlierThreshold) const;
   /// @}
 
   /// @name Private Interface
@@ -213,11 +264,14 @@ class GTSAM_EXPORT RISAM {
   /** @brief Performs a inner loop iteration of a robust update.
    * @param convexFactors: The set of factors that are convex for this update.
    * @param muUpdateCount: Accum. for # of updates applied to convex factors.
+   * @param constrainedKeys: Optional ordering constraints preserved across
+   * inner GNC iterations.
    * @returns The set of factors that remain convex after this iteration.
    */
   FactorIndices runRobustIteration(
       const FactorIndices& convexFactors,
-      std::map<FactorIndex, size_t>& muUpdateCount);
+      std::map<FactorIndex, size_t>& muUpdateCount,
+      const std::optional<FastMap<Key, int>>& constrainedKeys = std::nullopt);
 
   /** @brief Compute the new value of $\mu$ for a given graduated factor.
    * @param currentEstimate: The current estimated solution.

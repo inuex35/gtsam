@@ -274,6 +274,9 @@ virtual class GemanMcClure: gtsam::noiseModel::mEstimator::Base {
       gtsam::noiseModel::mEstimator::GemanMcClure::GradScheme graduation,
       gtsam::noiseModel::mEstimator::Base::ReweightScheme reweight =
           gtsam::noiseModel::mEstimator::Base::Block);
+  static double ShapeParameterFromInfluenceThreshold(
+      double influenceThreshold, size_t dof,
+      double chiSquaredOutlierThreshold);
 
   // enabling serialization functionality
   void serializable() const;

@@ -345,6 +345,109 @@ TEST(RISAM, RISAMIntegrationTest) {
   CHECK(fullGraph.size() == *(actualOutliers.begin()));
 }
 
+/* ************************************************************************* */
+// Verifies RISAM::marginalizeLeaves keeps internal state synced for subsequent
+// robust updates.
+TEST(RISAM, MarginalizeLeavesAndContinue) {
+  SharedDiagonal odoNoise = noiseModel::Diagonal::Sigmas(
+      (Vector(3) << 0.1, 0.1, M_PI / 100.0).finished());
+  SharedDiagonal brNoise =
+      noiseModel::Diagonal::Sigmas((Vector(2) << M_PI / 100.0, 0.1).finished());
+
+  GMLoss::shared_ptr robustLoss =
+      GMLoss::Create(GMLoss::ShapeParameterFromInfluenceThreshold(0.1, 3, 0.95),
+                     GMLoss::GradScheme::SCALE_INVARIANT);
+  GradSch::shared_ptr scheduler = std::make_shared<GradSch>();
+  auto makeGraduatedBearingRange =
+      RISAM::MakeGraduated<BearingRangeFactor<Pose2, Point2>>(robustLoss,
+                                                              scheduler);
+
+  RISAM::Parameters params;
+  params.isam2Params.findUnusedFactorSlots = true;
+  RISAM risam(params);
+
+  NonlinearFactorGraph g0;
+  g0.addPrior(0, Pose2(0.0, 0.0, 0.0), odoNoise);
+  Values v0;
+  v0.insert(0, Pose2(0.0, 0.0, 0.0));
+  risam.update(g0, v0);
+
+  NonlinearFactorGraph g1;
+  g1.emplace_shared<BetweenFactor<Pose2>>(0, 1, Pose2(1.0, 0.0, 0.0), odoNoise);
+  g1.push_back(makeGraduatedBearingRange(
+      0, 100, Rot2::fromAngle(M_PI / 2.0), 5.0, brNoise));
+  Values v1;
+  v1.insert(1, Pose2(1.0, 0.0, 0.0));
+  v1.insert(100, Point2(0.0, 5.0));
+
+  FastMap<Key, int> constrained;
+  constrained[0] = 0;
+  constrained[1] = 1;
+  constrained[100] = 1;
+  risam.update(g1, v1, std::nullopt, FactorIndices(), constrained);
+
+  FactorIndices marginalIndices, deletedIndices;
+  risam.marginalizeLeaves(FastList<Key>{0}, &marginalIndices, &deletedIndices);
+  CHECK(!risam.valueExists(0));
+  CHECK(risam.valueExists(1));
+  CHECK(risam.valueExists(100));
+  CHECK(marginalIndices.size() >= 1);
+  CHECK(deletedIndices.size() >= 1);
+
+  NonlinearFactorGraph g2;
+  g2.emplace_shared<BetweenFactor<Pose2>>(1, 2, Pose2(1.0, 0.0, 0.0), odoNoise);
+  g2.push_back(makeGraduatedBearingRange(
+      2, 100, Rot2::fromAngle(0.4), 300.0, brNoise));  // gross outlier
+  Values v2;
+  v2.insert(2, Pose2(2.0, 0.0, 0.0));
+  risam.update(g2, v2);
+
+  Values est = risam.calculateEstimate();
+  CHECK(assert_equal(Pose2(2.0, 0.0, 0.0), est.at<Pose2>(2), 1e-2));
+  CHECK(1 == risam.getOutliers(0.95).size());
+}
+
+/* ************************************************************************* */
+// Verifies RISAM::removeVariables and RISAM::equals.
+TEST(RISAM, RemoveVariablesAndEquals) {
+  RISAM r1, r2;
+  NonlinearFactorGraph g;
+  g.addPrior(0, Pose2(0.0, 0.0, 0.0), noiseModel::Unit::Create(3));
+  Values v;
+  v.insert(0, Pose2(0.0, 0.0, 0.0));
+  v.insert(99, Pose2(1.0, 2.0, 0.0));  // pending variable with no factors
+  r1.update(g, v);
+  r2.update(g, v);
+  CHECK(r1.equals(r2));
+
+  r1.removeVariables(KeySet{99});
+  CHECK(!r1.valueExists(99));
+  CHECK(r1.valueExists(0));
+  CHECK(!r1.equals(r2));
+}
+
+/* ************************************************************************* */
+// Verifies GraduatedNonlinearFactor wraps runtime NonlinearFactors for RISAM.
+TEST(RISAMGraduatedFactor, GraduatedNonlinearFactor) {
+  GMLoss::shared_ptr robustLoss =
+      GMLoss::Create(1.0, GMLoss::GradScheme::SCALE_INVARIANT);
+  GradSch::shared_ptr scheduler = std::make_shared<GradSch>();
+
+  auto baseFactor = std::make_shared<PriorFactor<double>>(
+      0, 0.0, noiseModel::Unit::Create(1));
+  GraduatedNonlinearFactor factor(baseFactor, robustLoss, scheduler);
+
+  gtsam::Values values;
+  values.insert(0, 1.0);
+  CHECK(assert_equal(1.0, factor.residual(values), 1e-9));
+  CHECK(assert_equal(0.25, factor.error(values), 1e-9));
+
+  auto cloned = factor.clone();
+  auto gradClone = std::dynamic_pointer_cast<GraduatedFactor>(cloned);
+  CHECK(gradClone);
+  CHECK(assert_equal(0.25, gradClone->robustLoss(values), 1e-9));
+}
+
 /* ************************************************************************ */
 int main() {
   TestResult tr;
