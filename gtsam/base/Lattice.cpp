@@ -302,29 +302,46 @@ void sizeReduce(Matrix* basis, MatrixInt* transform, Matrix* lower,
   transform->row(k) -= q * transform->row(j);
 }
 
+/// Return true if n x m matrix G is already square lower-triangular with
+/// strictly positive finite diagonal (e.g. from FromCovariance/FromInformation
+/// or a sub-block of G_3).
+bool isLowerTriangularPositive(const Matrix& G) {
+  const Eigen::Index n = G.rows();
+  if (G.cols() != n) return false;
+  for (Eigen::Index i = 0; i < n; ++i) {
+    if (!std::isfinite(G(i, i)) || G(i, i) <= 0.0) return false;
+    for (Eigen::Index j = i + 1; j < n; ++j) {
+      if (G(i, j) != 0.0) return false;
+    }
+  }
+  return true;
+}
+
 /**
  * LLL reduction of row-basis generator matrix G2, updating unimodular W such
- * that G2 = W * G is preserved. Uses delta = 0.99 (standard strong LLL).
+ * that G2 = W * G is preserved, and returning the lower-triangular factor
+ * `lower` (G2 G2^T = lower lower^T). Uses delta = 0.99 (standard strong LLL).
  */
-void reduceLLL(Matrix* G2, MatrixInt* W, double delta = 0.99) {
+void reduceLLL(Matrix* G2, MatrixInt* W, Matrix* lower, double delta = 0.99) {
   const Eigen::Index n = G2->rows();
+  if (isLowerTriangularPositive(*G2)) {
+    *lower = *G2;
+  } else {
+    lowerTriangularQR(*G2, lower, nullptr);
+  }
   if (n <= 1) {
     return;
   }
-  // Maintain the triangular factor of the row basis. Size reduction
-  // changes only one row. A swap requires one orthogonal transformation.
-  Matrix lower;
-  lowerTriangularQR(*G2, &lower, nullptr);
 
   Eigen::Index k = 1;
   while (k < n) {
     const Eigen::Index p = k - 1;
-    sizeReduce(G2, W, &lower, k, p);
-    const double a = lower(p, p), b = lower(k, p), c = lower(k, k);
+    sizeReduce(G2, W, lower, k, p);
+    const double a = (*lower)(p, p), b = (*lower)(k, p), c = (*lower)(k, k);
     if (b * b + c * c >= delta * a * a) {
       // Earlier columns cannot affect the Lovasz test.
       for (Eigen::Index j = p - 1; j >= 0; --j) {
-        sizeReduce(G2, W, &lower, k, j);
+        sizeReduce(G2, W, lower, k, j);
       }
       ++k;
       continue;
@@ -332,18 +349,18 @@ void reduceLLL(Matrix* G2, MatrixInt* W, double delta = 0.99) {
 
     G2->row(k).swap(G2->row(p));
     W->row(k).swap(W->row(p));
-    lower.row(k).head(p).swap(lower.row(p).head(p));
+    lower->row(k).head(p).swap(lower->row(p).head(p));
 
     // Reflect [b, c] to [r, 0] and [a, 0] to [a*b/r, a*c/r].
     const double r = std::hypot(b, c);
     const double x = b / r, y = c / r;
-    lower(p, p) = r;
-    lower(k, p) = a * x;
-    lower(k, k) = a * y;
+    (*lower)(p, p) = r;
+    (*lower)(k, p) = a * x;
+    (*lower)(k, k) = a * y;
     for (Eigen::Index i = k + 1; i < n; ++i) {
-      const double left = lower(i, p), right = lower(i, k);
-      lower(i, p) = x * left + y * right;
-      lower(i, k) = y * left - x * right;
+      const double left = (*lower)(i, p), right = (*lower)(i, k);
+      (*lower)(i, p) = x * left + y * right;
+      (*lower)(i, k) = y * left - x * right;
     }
     k = std::max<Eigen::Index>(p, 1);
   }
@@ -412,7 +429,8 @@ void reduceKZ(Matrix* G2, MatrixInt* W) {
   }
 
   // Step 0: LLL-reduce first so SHORTESTVECTOR is fast (Agrell p. 2210-2211)
-  reduceLLL(G2, W, 0.99);
+  Matrix lower;
+  reduceLLL(G2, W, &lower, 0.99);
 
   Matrix G3;
   for (Eigen::Index i = 0; i < n; ++i) {
@@ -424,7 +442,8 @@ void reduceKZ(Matrix* G2, MatrixInt* W) {
       Matrix Gsub = G3.bottomRightCorner(d, d);
       MatrixInt Wsub = MatrixInt::Identity(d, d);
       // LLL-reduce projected sublattice for fast SHORTESTVECTOR
-      reduceLLL(&Gsub, &Wsub, 0.99);
+      Matrix subLower;
+      reduceLLL(&Gsub, &Wsub, &subLower, 0.99);
       Matrix Gsub3;
       lowerTriangularQR(Gsub, &Gsub3, nullptr);
       Matrix Hsub = Gsub3.triangularView<Eigen::Lower>().solve(
@@ -521,16 +540,30 @@ Lattice::Lattice(const Matrix& generator, LatticeReduction reduction)
   MatrixInt W = MatrixInt::Identity(n, n);
 
   if (reduction_ == LatticeReduction::LLL) {
-    reduceLLL(&reducedGenerator_, &W, 0.99);
-  } else if (reduction_ == LatticeReduction::KZ) {
-    reduceKZ(&reducedGenerator_, &W);
+    reduceLLL(&reducedGenerator_, &W, &lowerTriangular_, 0.99);
+    unimodularTransform_ = W.cast<double>();
+    inverseLowerTriangular_ =
+        lowerTriangular_.triangularView<Eigen::Lower>().solve(
+            Matrix::Identity(n, n));
+    rotation_.noalias() = inverseLowerTriangular_ * reducedGenerator_;
+  } else if (reduction_ == LatticeReduction::None &&
+             isLowerTriangularPositive(reducedGenerator_)) {
+    unimodularTransform_ = Matrix::Identity(n, n);
+    lowerTriangular_ = reducedGenerator_;
+    inverseLowerTriangular_ =
+        lowerTriangular_.triangularView<Eigen::Lower>().solve(
+            Matrix::Identity(n, n));
+    rotation_ = Matrix::Identity(n, n);
+  } else {
+    if (reduction_ == LatticeReduction::KZ) {
+      reduceKZ(&reducedGenerator_, &W);
+    }
+    unimodularTransform_ = W.cast<double>();
+    lowerTriangularQR(reducedGenerator_, &lowerTriangular_, &rotation_);
+    inverseLowerTriangular_ =
+        lowerTriangular_.triangularView<Eigen::Lower>().solve(
+            Matrix::Identity(n, n));
   }
-
-  unimodularTransform_ = W.cast<double>();
-  lowerTriangularQR(reducedGenerator_, &lowerTriangular_, &rotation_);
-  inverseLowerTriangular_ =
-      lowerTriangular_.triangularView<Eigen::Lower>().solve(
-          Matrix::Identity(n, n));
 }
 
 Lattice Lattice::FromCovariance(const Matrix& covariance,
@@ -542,15 +575,17 @@ Lattice Lattice::FromCovariance(const Matrix& covariance,
         "matrix");
   }
   const Matrix Qsym = 0.5 * (covariance + covariance.transpose());
-  Eigen::LLT<Matrix> llt(Qsym);
+  // Reverse-order Cholesky: P Q P = L_p L_p^T => U = P L_p P is upper-triangular
+  // with U U^T = Q, so G = U^{-T} is already lower-triangular with G G^T = Q^{-1}.
+  const Matrix Qrev = Qsym.colwise().reverse().rowwise().reverse();
+  Eigen::LLT<Matrix> llt(Qrev);
   if (llt.info() != Eigen::Success) {
     throw std::invalid_argument(
         "Lattice::FromCovariance: covariance must be positive definite");
   }
-  // Q = L * L^T = R^T * R with R = L^T upper-triangular.
-  // G = R^{-1} satisfies G * G^T = R^{-1} * R^{-T} = Q^{-1}.
-  const Matrix R = llt.matrixU();
-  const Matrix G = R.triangularView<Eigen::Upper>().solve(Matrix::Identity(n, n));
+  const Matrix U = llt.matrixL().toDenseMatrix().colwise().reverse().rowwise().reverse();
+  const Matrix G = U.transpose().triangularView<Eigen::Lower>().solve(
+      Matrix::Identity(n, n));
   return Lattice(G, reduction);
 }
 
