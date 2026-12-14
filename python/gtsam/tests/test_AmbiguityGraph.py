@@ -266,6 +266,68 @@ class TestAmbiguityGraph(unittest.TestCase):
         self.assertEqual(nb_tie, 0)
         self.assertIsNone(x_tie)
 
+    def test_resolve_pose3_target(self):
+        """AmbiguityGraph.resolve supports manifold Pose3 targets via targetValues."""
+        edges = [
+            gtsam.AmbiguityEdge(0, s, 0, N(s)) for s in range(4)
+        ] + [
+            gtsam.AmbiguityEdge(0, s, 0, N(10 + s)) for s in range(4)
+        ]
+        amb_graph = gtsam.AmbiguityGraph(edges)
+        D = amb_graph.cycleBasis()
+
+        x_true = gtsam.Pose3(
+            gtsam.Rot3.RzRyRx(0.05, -0.03, 0.1), np.array([10.0, -5.0, 2.0])
+        )
+        x_prior = x_true.retract(np.array([0.002, -0.001, 0.003, 0.012, -0.01, 0.008]))
+        u_true = np.array([3.0, -2.0, 5.0, 1.0])
+        pose_jacs = [
+            np.array([[0.2, -0.1, 0.3, 1.0, 0.0, 0.2]]),
+            np.array([[-0.1, 0.25, -0.15, 0.0, 1.0, 0.3]]),
+            np.array([[0.15, 0.2, -0.2, -0.6, 0.4, 0.7]]),
+            np.array([[-0.2, -0.15, 0.1, 0.5, -0.7, 0.5]]),
+        ]
+        lam = 0.19
+
+        fg = amb_graph.cutSpaceFactors(1.0)
+        init = gtsam.Values()
+        lin_pt = gtsam.Values()
+        init.insert(X(0), x_prior)
+        lin_pt.insert(X(0), x_true)
+        fg.addPriorPose3(
+            X(0), x_prior,
+            gtsam.noiseModel.Diagonal.Sigmas(
+                np.array([0.01, 0.01, 0.01, 0.02, 0.02, 0.02])
+            ),
+        )
+        for e in edges:
+            init.insert(e.key, 0.0)
+            lin_pt.insert(e.key, 0.0)
+
+        for c in range(4):
+            nz = [j for j in range(len(edges)) if abs(D[c, j]) > 0.5]
+            j0, j1 = nz[0], nz[1]
+            obs = np.array([lam * (u_true[c] + 0.01 * (c - 1.5))])
+            jf = gtsam.JacobianFactor(
+                X(0), pose_jacs[c],
+                edges[j0].key, np.array([[lam * D[c, j0]]]),
+                edges[j1].key, np.array([[lam * D[c, j1]]]),
+                obs, gtsam.noiseModel.Isotropic.Sigma(1, lam * 0.02),
+            )
+            fg.add(gtsam.LinearContainerFactor(jf, lin_pt))
+
+        batch_est = gtsam.GaussNewtonOptimizer(fg, init).optimize()
+        res = amb_graph.resolve(fg, batch_est, [X(0)], True, gtsam.LatticeReduction.MLAMBDA)
+        np.testing.assert_allclose(res.integerCycles, u_true, atol=1e-9)
+        self.assertEqual(res.targetState.size, 0)
+        self.assertEqual(res.targetCovariance.shape, (6, 6))
+        self.assertTrue(res.targetValues.exists(X(0)))
+        x_fixed = res.targetValues.atPose3(X(0))
+        self.assertLess(
+            np.linalg.norm(x_true.localCoordinates(x_fixed)),
+            np.linalg.norm(x_true.localCoordinates(batch_est.atPose3(X(0)))),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

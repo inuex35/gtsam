@@ -681,6 +681,7 @@ class AmbiguityEdge {
 class GnssAmbiguityResult {
   GnssAmbiguityResult();
   gtsam::Vector integerCycles;
+  gtsam::Values targetValues;
   gtsam::Vector targetState;
   gtsam::Matrix targetCovariance;
   double squaredDistance;

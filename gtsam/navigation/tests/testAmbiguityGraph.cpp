@@ -699,6 +699,120 @@ TEST(AmbiguityGraph, RejectsSingularCycleHybridTargetsAcrossOverloads) {
 }
 
 /* ************************************************************************* */
+// Verify AmbiguityGraph::resolve retracts Pose3 targets on the SE(3) manifold.
+TEST(AmbiguityGraph, ResolvePose3Target) {
+  // 2 receivers x 5 satellites -> 4 fundamental DD cycles, coupled to a Pose3
+  // with a nonzero lever arm (tightly-coupled GNSS/IMU style).
+  const std::vector<AmbiguityEdge> edges = {
+      AmbiguityEdge(0, 0, 0, N(0)),  AmbiguityEdge(0, 1, 0, N(1)),
+      AmbiguityEdge(0, 2, 0, N(2)),  AmbiguityEdge(0, 3, 0, N(3)),
+      AmbiguityEdge(0, 4, 0, N(4)),  AmbiguityEdge(1, 0, 0, N(10)),
+      AmbiguityEdge(1, 1, 0, N(11)), AmbiguityEdge(1, 2, 0, N(12)),
+      AmbiguityEdge(1, 3, 0, N(13)), AmbiguityEdge(1, 4, 0, N(14)),
+  };
+  const AmbiguityGraph ambGraph(edges);
+
+  const Pose3 xTrue(Rot3::RzRyRx(0.05, -0.03, 0.1), Point3(10.0, -5.0, 2.0));
+  const Vector6 priorErr = (Vector6() << 0.002, -0.001, 0.003, 0.012, -0.010, 0.008).finished();
+  const Pose3 xPrior = xTrue.retract(priorErr);
+  const Vector4 uTrue(3.0, -2.0, 5.0, 1.0);
+
+  NonlinearFactorGraph fg = ambGraph.cutSpaceFactors(1.0);
+  Values init;
+  init.insert(X(0), xPrior);
+  fg.emplace_shared<PriorFactor<Pose3>>(
+      X(0), xPrior,
+      noiseModel::Diagonal::Sigmas(
+          (Vector6() << 0.01, 0.01, 0.01, 0.02, 0.02, 0.02).finished()));
+  for (const auto& e : edges) {
+    init.insert(e.key, 0.0);
+  }
+
+  // Linearized carrier-phase observations in Pose3 tangent space (coupling
+  // both rotation via lever arm and translation with the 4 DD cycles).
+  const double lam = 0.19;
+  const std::array<Vector6, 4> poseJac = {
+      (Vector6() << 0.2, -0.1, 0.3, 1.0, 0.0, 0.2).finished(),
+      (Vector6() << -0.1, 0.25, -0.15, 0.0, 1.0, 0.3).finished(),
+      (Vector6() << 0.15, 0.2, -0.2, -0.6, 0.4, 0.7).finished(),
+      (Vector6() << -0.2, -0.15, 0.1, 0.5, -0.7, 0.5).finished(),
+  };
+  const std::array<double, 4> uNoise = {0.02, -0.015, 0.01, -0.01};
+
+  Values linPt;
+  linPt.insert(X(0), xTrue);
+  for (const auto& e : edges) linPt.insert(e.key, 0.0);
+
+  for (size_t c = 0; c < 4; ++c) {
+    const auto dRow = ambGraph.cycleBasis().row(static_cast<Eigen::Index>(c));
+    std::vector<std::pair<Key, Matrix>> terms;
+    terms.emplace_back(X(0), Matrix(poseJac[c].transpose()));
+    for (size_t j = 0; j < edges.size(); ++j) {
+      const double coeff = dRow(static_cast<Eigen::Index>(j));
+      if (std::abs(coeff) > 0.5) {
+        terms.emplace_back(edges[j].key, Matrix11::Constant(lam * coeff));
+      }
+    }
+    const Vector1 rhs(lam * (uTrue(static_cast<Eigen::Index>(c)) + uNoise[c]));
+    const auto noise = noiseModel::Isotropic::Sigma(1, lam * 0.02);
+    fg.emplace_shared<LinearContainerFactor>(
+        JacobianFactor(terms, rhs, noise), linPt);
+  }
+
+  const Values batchEst = GaussNewtonOptimizer(fg, init).optimize();
+  ISAM2Params isamParams;
+  isamParams.factorization = ISAM2Params::QR;
+  ISAM2 isam(isamParams);
+  isam.update(fg, init);
+  const Values isamEst = isam.calculateEstimate();
+
+  const GnssAmbiguityResult resBatch =
+      ambGraph.resolve(fg, batchEst, {X(0)}, true, LatticeReduction::MLAMBDA);
+  const GnssAmbiguityResult resIsam =
+      ambGraph.resolve(isam, isamEst, {X(0)}, true, LatticeReduction::MLAMBDA);
+
+  EXPECT(assert_equal(uTrue, resBatch.integerCycles, 1e-9));
+  EXPECT_LONGS_EQUAL(0, resBatch.targetState.size());
+  EXPECT_LONGS_EQUAL(6, resBatch.targetCovariance.rows());
+  EXPECT_LONGS_EQUAL(6, resBatch.targetCovariance.cols());
+  CHECK(resBatch.targetValues.exists(X(0)));
+
+  const Pose3 xFixedBatch = resBatch.targetValues.at<Pose3>(X(0));
+  const Pose3 xFixedIsam = resIsam.targetValues.at<Pose3>(X(0));
+  EXPECT(assert_equal(xFixedBatch, xFixedIsam, 1e-8));
+  EXPECT(assert_equal(resBatch.targetCovariance, resIsam.targetCovariance, 1e-8));
+
+  // Fixed Pose3 covariance is strictly tighter than float Pose3 covariance.
+  EXPECT(resBatch.targetCovariance.trace() <
+         isam.marginalCovariance(X(0)).trace());
+
+  // Compare against explicit fixed-cycle re-optimization.
+  NonlinearFactorGraph fixedFg = fg;
+  for (size_t c = 0; c < 4; ++c) {
+    const auto dRow = ambGraph.cycleBasis().row(static_cast<Eigen::Index>(c));
+    std::vector<std::pair<Key, Matrix>> terms;
+    for (size_t j = 0; j < edges.size(); ++j) {
+      const double coeff = dRow(static_cast<Eigen::Index>(j));
+      if (std::abs(coeff) > 0.5) {
+        terms.emplace_back(edges[j].key, Matrix11::Constant(coeff));
+      }
+    }
+    const Vector1 rhs(resBatch.integerCycles(static_cast<Eigen::Index>(c)));
+    fixedFg.emplace_shared<LinearContainerFactor>(
+        JacobianFactor(terms, rhs, noiseModel::Isotropic::Sigma(1, 1e-4)),
+        linPt);
+  }
+  GaussNewtonParams gnParams;
+  gnParams.setLinearSolverType("MULTIFRONTAL_QR");
+  const Values reoptEst = GaussNewtonOptimizer(fixedFg, batchEst, gnParams).optimize();
+  EXPECT(assert_equal(reoptEst.at<Pose3>(X(0)), xFixedBatch, 1e-4));
+
+  // resolveHybrid still requires Euclidean targets and rejects Pose3 cleanly.
+  CHECK_EXCEPTION(ambGraph.resolveHybrid(fg, batchEst, {X(0)}, 3),
+                  std::invalid_argument);
+}
+
+/* ************************************************************************* */
 int main() {
   TestResult tr;
   return TestRegistry::runAllTests(tr);

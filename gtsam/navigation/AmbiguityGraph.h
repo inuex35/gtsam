@@ -170,8 +170,11 @@ struct GTSAM_EXPORT AmbiguityEdge {
  */
 struct GTSAM_EXPORT GnssAmbiguityResult {
   Vector integerCycles;     ///< Best integer cycle vector u_0 in Z^n.
-  Vector targetState;       ///< Conditional MAP state stacked in targetKeys order.
-  Matrix targetCovariance;  ///< Conditional covariance Sigma_{x|u} (d x d).
+  Values targetValues;      ///< Conditional MAP target Values (retracted on manifold).
+  Vector targetState;       ///< Conditional MAP state stacked in targetKeys order
+                            ///< (populated when all targetKeys are Euclidean; empty
+                            ///< if any target is a manifold such as Pose3).
+  Matrix targetCovariance;  ///< Conditional tangent-space covariance Sigma_{x|u} (d x d).
   double squaredDistance = 0.0;  ///< Best squared Mahalanobis distance d_0^2.
   double secondSquaredDistance =
       std::numeric_limits<double>::quiet_NaN();  ///< Runner-up d_1^2 (or NaN).
