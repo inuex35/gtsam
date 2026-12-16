@@ -22,6 +22,7 @@
 #include <gtsam/dllexport.h>
 #include <gtsam/nonlinear/LevenbergMarquardtParams.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/linear/VectorValues.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/linear/cuda/LinearSolver.h>
 
@@ -98,6 +99,20 @@ class GTSAM_EXPORT SparseLevenbergMarquardtOptimizer {
 
   /// Run batch optimization and return the retained final values.
   const Values& optimize();
+  /**
+   * Solve the adjoint linear system (H + damping * D) v = rhs at the
+   * converged values, for implicit differentiation (E2E learning backward).
+   *
+   * On the CUDA cuDSS path, the normal matrix H = J^T J is formed and factored
+   * on the GPU once; repeated calls with the same damping reuse the numerical
+   * Cholesky factor and execute only the triangular solve phase on the GPU.
+   *
+   * @param rhs Tangent-space gradient vector keyed by variable keys. Missing
+   *   keys are treated as zero.
+   * @param damping Non-negative diagonal damping (default 0.0 for exact H).
+   * @return Adjoint solution v in tangent space.
+   */
+  VectorValues solveAdjoint(const VectorValues& rhs, double damping = 0.0);
   /// Return the current values.
   const Values& values() const;
   /// Return the nonlinear error at the current values.

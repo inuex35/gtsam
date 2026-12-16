@@ -22,6 +22,8 @@
 #include <gtsam/base/cuda/Context.h>
 #include <gtsam/base/types.h>
 #include <gtsam/config.h>
+#include <gtsam/linear/GaussianFactorGraph.h>
+#include <gtsam/linear/HessianFactor.h>
 #include <gtsam/linear/cuda/LinearSolver.h>
 #include <gtsam/linear/cuda/internal/BlockOrdering.h>
 #include <gtsam/linear/cuda/internal/PcgSolver.h>
@@ -161,6 +163,9 @@ struct SparseLevenbergMarquardtOptimizer::Impl {
   std::shared_ptr<HostSparseJacobian> host;
   std::shared_ptr<DeviceSparseJacobianNormalEquations> device;
   std::shared_ptr<LinearSolverSession> linearSession;
+  DeviceArray<double> adjointRhs;
+  bool adjointFactorValid = false;
+  double adjointFactorDamping = std::numeric_limits<double>::quiet_NaN();
 
   Impl(const NonlinearFactorGraph& inputGraph, const Values& inputValues,
        const SparseLevenbergMarquardtParams& inputParameters)
@@ -689,6 +694,116 @@ struct SparseLevenbergMarquardtOptimizer::Impl {
     }
     return currentValues;
   }
+
+  VectorValues solveAdjointCpu(const VectorValues& rhs, double damping) const {
+    const auto gfg = graph->linearize(currentValues);
+    const KeyInfo layout = keyInfo ? *keyInfo : KeyInfo(currentValues.dims());
+    GaussianFactorGraph adjGraph;
+    adjGraph.reserve(gfg->size() + layout.size());
+    for (const auto& factor : *gfg) {
+      if (!factor) continue;
+      auto hf = std::make_shared<HessianFactor>(*factor);
+      hf->linearTerm().setZero();
+      adjGraph.push_back(std::move(hf));
+    }
+    for (const auto& [key, entry] : layout) {
+      Vector g = Vector::Zero(static_cast<Eigen::Index>(entry.dim));
+      if (rhs.exists(key)) {
+        const Vector& block = rhs.at(key);
+        if (static_cast<size_t>(block.size()) != entry.dim) {
+          throw std::invalid_argument(
+              "SparseLevenbergMarquardtOptimizer::solveAdjoint: rhs block "
+              "dimension mismatch");
+        }
+        if (!block.allFinite()) {
+          throw std::invalid_argument(
+              "SparseLevenbergMarquardtOptimizer::solveAdjoint: non-finite rhs");
+        }
+        g = block;
+      }
+      const Eigen::Index dim = static_cast<Eigen::Index>(entry.dim);
+      Matrix Hdiag = Matrix::Zero(dim, dim);
+      if (damping > 0.0) Hdiag.diagonal().setConstant(damping);
+      adjGraph.add(HessianFactor(key, Hdiag, g, 0.0));
+    }
+    return adjGraph.optimize();
+  }
+
+  VectorValues solveAdjoint(const VectorValues& rhs, double damping) {
+    if (!optimized) {
+      throw std::logic_error(
+          "SparseLevenbergMarquardtOptimizer::solveAdjoint called before "
+          "optimize()");
+    }
+    if (!std::isfinite(damping) || damping < 0.0) {
+      throw std::invalid_argument(
+          "SparseLevenbergMarquardtOptimizer::solveAdjoint: damping must be "
+          "finite and non-negative");
+    }
+    if (optimizationResult.backend ==
+            SparseLevenbergMarquardtBackend::CpuFallback ||
+        !device || !plan || !keyInfo || !linearSession) {
+      return solveAdjointCpu(rhs, damping);
+    }
+
+    if (needsLinearization) {
+      linearize();
+      adjointFactorValid = false;
+      if (optimizationResult.backend ==
+          SparseLevenbergMarquardtBackend::CpuFallback) {
+        return solveAdjointCpu(rhs, damping);
+      }
+    }
+
+    const size_t totalCols = static_cast<size_t>(plan->columns());
+    std::vector<double> hostRhs(totalCols, 0.0);
+    for (const auto& [key, entry] : *keyInfo) {
+      if (!rhs.exists(key)) continue;
+      const Vector& block = rhs.at(key);
+      if (static_cast<size_t>(block.size()) != entry.dim) {
+        throw std::invalid_argument(
+            "SparseLevenbergMarquardtOptimizer::solveAdjoint: rhs block "
+            "dimension mismatch");
+      }
+      if (!block.allFinite()) {
+        throw std::invalid_argument(
+            "SparseLevenbergMarquardtOptimizer::solveAdjoint: non-finite rhs");
+      }
+      for (size_t i = 0; i < entry.dim; ++i) {
+        hostRhs[entry.start + i] = block[static_cast<Eigen::Index>(i)];
+      }
+    }
+
+    std::vector<double> hostSolution;
+    runDeviceStage("CUDA adjoint solve", [&] {
+      const cudaStream_t stream = context->stream();
+      if (parameters.linear.backend == LinearSolverType::Pcg) {
+        device->prepareOperatorSystem(damping, stream);
+        adjointRhs.upload(hostRhs, stream);
+        linearSession->invalidateWarmStart();
+        linearSession->solve(device->linearOperator(), device->preconditioner(),
+                             adjointRhs.data(), &device->deviceDelta(), stream);
+      } else {
+        device->mutableSystem().rhs().upload(hostRhs, stream);
+        if (!adjointFactorValid || damping != adjointFactorDamping) {
+          device->applyExplicitDamping(damping, stream);
+          linearSession->solve(device->system(), &device->deviceDelta(), stream);
+          adjointFactorValid = true;
+          adjointFactorDamping = damping;
+        } else {
+          linearSession->solveWithCurrentFactorization(
+              device->system(), &device->deviceDelta(), stream);
+        }
+      }
+      device->deviceDelta().download(&hostSolution, stream);
+      GTSAM_CUDA_CHECK(cudaStreamSynchronize(stream));
+    });
+
+    snapshotDeviceProfile();
+    const Eigen::Map<const Vector> flatSolution(
+        hostSolution.data(), static_cast<Eigen::Index>(hostSolution.size()));
+    return buildVectorValues(flatSolution, *keyInfo);
+  }
   struct Batch {
     std::vector<Impl*> members;
 
@@ -891,6 +1006,11 @@ SparseLevenbergMarquardtOptimizer::~SparseLevenbergMarquardtOptimizer() =
 
 const Values& SparseLevenbergMarquardtOptimizer::optimize() {
   return impl_->optimize();
+}
+
+VectorValues SparseLevenbergMarquardtOptimizer::solveAdjoint(
+    const VectorValues& rhs, double damping) {
+  return impl_->solveAdjoint(rhs, damping);
 }
 
 const Values& SparseLevenbergMarquardtOptimizer::values() const {

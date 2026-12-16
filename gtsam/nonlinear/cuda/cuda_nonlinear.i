@@ -7,6 +7,7 @@ namespace gtsam {
 
 #include <gtsam/nonlinear/LevenbergMarquardtParams.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/linear/VectorValues.h>
 #include <gtsam/nonlinear/Values.h>
 
 namespace cuda {
@@ -95,6 +96,8 @@ class SparseLevenbergMarquardtOptimizer {
           gtsam::cuda::SparseLevenbergMarquardtParams());
 
   const gtsam::Values& optimize();
+  gtsam::VectorValues solveAdjoint(const gtsam::VectorValues& rhs,
+                                   double damping = 0.0);
   const gtsam::Values& values() const;
   double error() const;
   const gtsam::cuda::SparseLevenbergMarquardtParams& params() const;

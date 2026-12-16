@@ -99,6 +99,10 @@ class GTSAM_EXPORT LinearSolverSession {
   void solve(const DeviceSparseSpdSystem& system,
              DeviceArray<double>* solution,
              cudaStream_t stream = nullptr);
+  /// Solve one analyzed sparse SPD system reusing the current factorization.
+  void solveWithCurrentFactorization(const DeviceSparseSpdSystem& system,
+                                     DeviceArray<double>* solution,
+                                     cudaStream_t stream = nullptr);
   /// Solve one analyzed matrix-free system with PCG.
   void solve(const LinearOperator& linearOperator,
              const Preconditioner& preconditioner, const double* rhs,
