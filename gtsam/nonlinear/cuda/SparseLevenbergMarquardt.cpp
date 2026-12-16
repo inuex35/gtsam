@@ -382,10 +382,22 @@ struct SparseLevenbergMarquardtOptimizer::Impl {
         maybeStartTiming(parameters.collectTiming);
     try {
       keyInfo = std::make_shared<KeyInfo>(initialValues.dims());
-      plan = std::make_shared<SparseJacobianPlan>(*graph, *keyInfo);
-      if (plan->rows() <= 0 || plan->columns() <= 0 || plan->nonzeros() <= 0) {
+      try {
+        plan = std::make_shared<SparseJacobianPlan>(*graph, *keyInfo);
+      } catch (const std::invalid_argument&) {
+        plan = std::make_shared<SparseJacobianPlan>(*graph, *keyInfo,
+                                                    initialValues);
+      }
+      const bool hasJac = plan->rows() > 0 && plan->nonzeros() > 0;
+      const bool hasHess =
+          plan->hasHessianFactors() && plan->hessianNonzeros() > 0;
+      if (plan->columns() <= 0 || (!hasJac && !hasHess)) {
         throw std::invalid_argument(
             "direct sparse Jacobian plan must have positive dimensions");
+      }
+      if (hasHess && parameters.linear.backend != LinearSolverType::Cudss) {
+        throw std::invalid_argument(
+            "HessianFactor support requires the cuDSS backend");
       }
     } catch (const std::invalid_argument& error) {
       accumulateTiming(parameters.collectTiming, planStart,
@@ -510,6 +522,31 @@ struct SparseLevenbergMarquardtOptimizer::Impl {
       if (batchIndex)
         throw std::invalid_argument("batch[" + std::to_string(*batchIndex) +
                                     "]: " + detail);
+      if (linearizationStatus.failure ==
+              DirectJacobianFailure::UnsupportedGaussianFactor &&
+          !plan->hasHessianFactors() &&
+          optimizationResult.outerLinearizations == 1 &&
+          parameters.linear.backend == LinearSolverType::Cudss) {
+        try {
+          auto hessPlan = std::make_shared<SparseJacobianPlan>(
+              *graph, *keyInfo, currentValues);
+          if (hessPlan->hasHessianFactors() && hessPlan->hessianNonzeros() > 0) {
+            plan = std::move(hessPlan);
+            host = std::make_shared<HostSparseJacobian>(*plan);
+            device = std::make_shared<DeviceSparseJacobianNormalEquations>();
+            DeviceNormalSolverOptions solverOptions;
+            solverOptions.backend = DeviceNormalSolverBackend::Cudss;
+            device->initialize(*plan, context->stream(),
+                               parameters.collectTiming, solverOptions);
+            linearSession =
+                std::make_shared<LinearSolverSession>(parameters.linear);
+            --optimizationResult.outerLinearizations;
+            return linearize(group);
+          }
+        } catch (const std::exception&) {
+          // Fall through to standard CPU fallback / error path.
+        }
+      }
       const bool globalStructuralMismatch =
           linearizationStatus.failure ==
               DirectJacobianFailure::StructuralMismatch &&

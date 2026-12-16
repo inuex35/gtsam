@@ -57,14 +57,21 @@ class HostSparseJacobian {
   explicit HostSparseJacobian(const SparseJacobianPlan& plan)
       : structuralFingerprint_(plan.structuralFingerprint()),
         values_(static_cast<size_t>(plan.nonzeros())),
-        rhs_(static_cast<size_t>(plan.rows())) {
+        rhs_(static_cast<size_t>(plan.rows())),
+        hessianValues_(static_cast<size_t>(plan.hessianNonzeros())),
+        hessianLinear_(plan.hasHessianFactors()
+                           ? static_cast<size_t>(plan.columns())
+                           : 0) {
     clear();
   }
 
-  /// Zeroes both buffers in place, leaving their addresses and sizes unchanged.
+  /// Zeroes all buffers in place, leaving their addresses and sizes unchanged.
   void clear() {
     values_.clear();
     rhs_.clear();
+    hessianValues_.clear();
+    hessianLinear_.clear();
+    hessianConstant_ = 0.0;
   }
 
   /// Borrows the flat Jacobian values, in the plan's CSR order.
@@ -82,10 +89,25 @@ class HostSparseJacobian {
   /// Returns the fingerprint of the plan this buffer was sized for.
   uint64_t structuralFingerprint() const { return structuralFingerprint_; }
 
+  /// Pinned Hessian CSR values (symmetric full CSR), empty when no HessianFactors.
+  double* hessianValuesData() { return hessianValues_.data(); }
+  const double* hessianValuesData() const { return hessianValues_.data(); }
+  size_t hessianValuesSize() const { return hessianValues_.size(); }
+  /// Pinned Hessian linear term g (length columns when hasHessianFactors).
+  double* hessianLinearData() { return hessianLinear_.data(); }
+  const double* hessianLinearData() const { return hessianLinear_.data(); }
+  size_t hessianLinearSize() const { return hessianLinear_.size(); }
+  /// Sum of HessianFactor constant terms f (model error adds 0.5 * f).
+  double hessianConstant() const { return hessianConstant_; }
+  void addHessianConstant(double f) { hessianConstant_ += f; }
+
  private:
   uint64_t structuralFingerprint_ = 0;
   PinnedHostArray<double> values_;
   PinnedHostArray<double> rhs_;
+  PinnedHostArray<double> hessianValues_;
+  PinnedHostArray<double> hessianLinear_;
+  double hessianConstant_ = 0.0;
 };
 
 }  // namespace gtsam::cuda

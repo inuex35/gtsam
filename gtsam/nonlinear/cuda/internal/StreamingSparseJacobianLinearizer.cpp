@@ -20,6 +20,7 @@
 #include <gtsam/base/types.h>
 #include <gtsam/config.h>
 #include <gtsam/linear/GaussianFactorGraph.h>
+#include <gtsam/linear/HessianFactor.h>
 #include <gtsam/linear/JacobianFactor.h>
 #include <gtsam/linear/NoiseModel.h>
 #include <gtsam/nonlinear/cuda/internal/StreamingSparseJacobianLinearizer.h>
@@ -93,6 +94,136 @@ DirectJacobianStatus validateOutput(const SparseJacobianPlan& plan,
     return failureStatus(DirectJacobianFailure::StructuralMismatch,
                    "output RHS size does not match the sparse plan");
   }
+  if (output->hessianValuesSize() !=
+      static_cast<size_t>(plan.hessianNonzeros())) {
+    return failureStatus(DirectJacobianFailure::StructuralMismatch,
+                   "output Hessian values size does not match the sparse plan");
+  }
+  const size_t expectedLinear =
+      plan.hasHessianFactors() ? static_cast<size_t>(plan.columns()) : 0;
+  if (output->hessianLinearSize() != expectedLinear) {
+    return failureStatus(DirectJacobianFailure::StructuralMismatch,
+                   "output Hessian linear size does not match the sparse plan");
+  }
+  return {};
+}
+
+DirectJacobianStatus scatterOneHessianFactor(
+    const std::shared_ptr<GaussianFactor>& gaussian, size_t factorIndex,
+    const SparseJacobianPlan& plan, HostSparseJacobian* output) {
+  if (!gaussian) {
+    return {};
+  }
+  const auto* hessian = dynamic_cast<const HessianFactor*>(gaussian.get());
+  if (!hessian) {
+    const GaussianFactor& factor = *gaussian;
+    return factorFailureStatus(
+        DirectJacobianFailure::UnsupportedGaussianFactor, factorIndex,
+        "expected HessianFactor, got " + demangle(typeid(factor).name()));
+  }
+  const SparseJacobianFactorWritePlan& factorPlan = plan.factor(factorIndex);
+  if (hessian->size() != factorPlan.blocks.size()) {
+    return factorFailureStatus(DirectJacobianFailure::StructuralMismatch,
+                               factorIndex,
+                               "Hessian block count does not match the plan");
+  }
+  for (const SparseJacobianBlockWritePlan& block : factorPlan.blocks) {
+    if (hessian->keys()[block.localBlockIndex] != block.key) {
+      return factorFailureStatus(DirectJacobianFailure::StructuralMismatch,
+                                 factorIndex,
+                                 "Hessian key order does not match the plan");
+    }
+    if (hessian->getDim(hessian->begin() + block.localBlockIndex) !=
+        block.width) {
+      return factorFailureStatus(DirectJacobianFailure::StructuralMismatch,
+                                 factorIndex,
+                                 "Hessian block width does not match the plan");
+    }
+  }
+  const double f = hessian->constantTerm();
+  if (!std::isfinite(f)) {
+    return factorFailureStatus(DirectJacobianFailure::NonFiniteValues,
+                               factorIndex,
+                               "Hessian constant term is non-finite");
+  }
+  const size_t nBlocks = factorPlan.blocks.size();
+  // Validate finiteness before mutating output.
+  for (size_t a = 0; a < nBlocks; ++a) {
+    const auto gA = hessian->linearTerm(hessian->begin() + a);
+    for (Eigen::Index r = 0; r < gA.rows(); ++r) {
+      if (!std::isfinite(gA(r, 0))) {
+        return factorFailureStatus(DirectJacobianFailure::NonFiniteValues,
+                                   factorIndex,
+                                   "Hessian linear term is non-finite");
+      }
+    }
+    const auto dA = hessian->info().diagonalBlock(a);
+    for (Eigen::Index r = 0; r < dA.rows(); ++r) {
+      for (Eigen::Index c = r; c < dA.cols(); ++c) {
+        if (!std::isfinite(dA(r, c))) {
+          return factorFailureStatus(DirectJacobianFailure::NonFiniteValues,
+                                     factorIndex,
+                                     "Hessian diagonal block is non-finite");
+        }
+      }
+    }
+    for (size_t b = a + 1; b < nBlocks; ++b) {
+      const auto oAB = hessian->info().aboveDiagonalBlock(a, b);
+      for (Eigen::Index r = 0; r < oAB.rows(); ++r) {
+        for (Eigen::Index c = 0; c < oAB.cols(); ++c) {
+          if (!std::isfinite(oAB(r, c))) {
+            return factorFailureStatus(
+                DirectJacobianFailure::NonFiniteValues, factorIndex,
+                "Hessian off-diagonal block is non-finite");
+          }
+        }
+      }
+    }
+  }
+
+  // Accumulate into pinned host Hessian CSR, linear term, and constant.
+  double* hVals = output->hessianValuesData();
+  double* hLin = output->hessianLinearData();
+  for (size_t a = 0; a < nBlocks; ++a) {
+    const auto& bA = factorPlan.blocks[a];
+    const auto gA = hessian->linearTerm(hessian->begin() + a);
+    for (int r = 0; r < bA.width; ++r) {
+      hLin[static_cast<size_t>(bA.globalColumnBegin + r)] += gA(r, 0);
+    }
+  }
+  for (const auto& pairPlan : factorPlan.hessianBlockPairs) {
+    const size_t a = pairPlan.blockA;
+    const size_t b = pairPlan.blockB;
+    const int widthA = factorPlan.blocks[a].width;
+    const int widthB = factorPlan.blocks[b].width;
+    if (a == b) {
+      const auto dA = hessian->info().diagonalBlock(a);
+      for (int r = 0; r < widthA; ++r) {
+        const int rowOff = pairPlan.rowStartOffsets[static_cast<size_t>(r)];
+        for (int c = 0; c < widthB; ++c) {
+          const double v = (r <= c) ? dA(r, c) : dA(c, r);
+          hVals[static_cast<size_t>(rowOff + c)] += v;
+        }
+      }
+    } else if (a < b) {
+      const auto oAB = hessian->info().aboveDiagonalBlock(a, b);
+      for (int r = 0; r < widthA; ++r) {
+        const int rowOff = pairPlan.rowStartOffsets[static_cast<size_t>(r)];
+        for (int c = 0; c < widthB; ++c) {
+          hVals[static_cast<size_t>(rowOff + c)] += oAB(r, c);
+        }
+      }
+    } else {
+      const auto oBA = hessian->info().aboveDiagonalBlock(b, a);
+      for (int r = 0; r < widthA; ++r) {
+        const int rowOff = pairPlan.rowStartOffsets[static_cast<size_t>(r)];
+        for (int c = 0; c < widthB; ++c) {
+          hVals[static_cast<size_t>(rowOff + c)] += oBA(c, r);
+        }
+      }
+    }
+  }
+  output->addHessianConstant(f);
   return {};
 }
 
@@ -101,6 +232,9 @@ DirectJacobianStatus scatterOneFactor(
     const SparseJacobianPlan& plan, HostSparseJacobian* output) {
   if (!gaussian) {
     return {};
+  }
+  if (plan.factor(factorIndex).isHessian) {
+    return scatterOneHessianFactor(gaussian, factorIndex, plan, output);
   }
 
   const auto* jacobian = dynamic_cast<const JacobianFactor*>(gaussian.get());
@@ -261,6 +395,10 @@ DirectJacobianStatus StreamingSparseJacobianLinearizer::linearize(
   }
 
   std::vector<DirectJacobianStatus> statuses(graph.size());
+  std::vector<std::shared_ptr<GaussianFactor>> deferredHessians;
+  if (plan.hasHessianFactors()) {
+    deferredHessians.resize(graph.size());
+  }
   std::vector<PerFactorTiming> timingSlots;
   if (profile) {
     timingSlots.resize(graph.size());
@@ -277,6 +415,8 @@ DirectJacobianStatus StreamingSparseJacobianLinearizer::linearize(
       statuses[factorIndex] = factorFailureStatus(
           DirectJacobianFailure::UnsupportedGaussianFactor, factorIndex,
           "active factor returned a null linearization");
+    } else if (plan.factor(factorIndex).isHessian) {
+      deferredHessians[factorIndex] = gaussian;
     } else {
       statuses[factorIndex] =
           scatterOneFactor(gaussian, factorIndex, plan, output);
@@ -326,6 +466,23 @@ DirectJacobianStatus StreamingSparseJacobianLinearizer::linearize(
     linearizeAndScatter(factorIndex);
   }
 #endif
+
+  if (plan.hasHessianFactors()) {
+    for (size_t factorIndex = 0; factorIndex < graph.size(); ++factorIndex) {
+      if (!plan.factor(factorIndex).isHessian || !statuses[factorIndex].ok()) {
+        continue;
+      }
+      const auto packStart =
+          profile ? ProfileClock::now() : ProfileClock::time_point{};
+      statuses[factorIndex] = scatterOneHessianFactor(
+          deferredHessians[factorIndex], factorIndex, plan, output);
+      if (profile) {
+        timingSlots[factorIndex].csrPacking +=
+            std::chrono::duration<double>(ProfileClock::now() - packStart)
+                .count();
+      }
+    }
+  }
 
   if (profile) {
     for (const PerFactorTiming& timing : timingSlots) {

@@ -1,3 +1,5 @@
+#include <gtsam/linear/HessianFactor.h>
+#include <gtsam/nonlinear/LinearContainerFactor.h>
 /* ----------------------------------------------------------------------------
 
  * GTSAM Copyright 2010, Georgia Tech Research Corporation,
@@ -887,7 +889,7 @@ TEST(SparseLevenbergMarquardt, FallsBackForDirectJacobianSemanticFailure) {
                    DirectJacobianFailure::ConstrainedFactor, 0);
 }
 
-// A Hessian linearization triggers scalar fallback and is invalid in a batch.
+// A Hessian linearization runs on CUDA cuDSS for scalar LM and is rejected in batch.
 TEST(SparseLevenbergMarquardt, ReturnedHessianFallsBackOnlyForScalarLM) {
   if (!CanRunSparseLevenbergMarquardt()) return;
 
@@ -898,11 +900,15 @@ TEST(SparseLevenbergMarquardt, ReturnedHessianFallsBackOnlyForScalarLM) {
   Values initial;
   initial.insert(kScalar0, -3.0);
 
-  CheckCpuFallback(result_, name_, graph, initial,
-                   SparseLevenbergMarquardtFallbackReason::DirectJacobianUnsupported,
-                   DirectJacobianFailure::UnsupportedGaussianFactor, 1,
-                   "expected JacobianFactor, got " +
-                       demangle(typeid(HessianFactor).name()));
+  SparseLevenbergMarquardtParams params;
+  params.fallbackOnUnsupported = false;
+  SparseLevenbergMarquardtOptimizer optimizer(graph, initial, params);
+  const Values actual = optimizer.optimize();
+  const Values expected =
+      LevenbergMarquardtOptimizer(graph, initial, params).optimize();
+  EXPECT(optimizer.result().backend == SparseLevenbergMarquardtBackend::Device);
+  EXPECT(assert_equal(expected, actual, 1e-8));
+  DOUBLES_EQUAL(graph.error(expected), optimizer.error(), 1e-10);
   CHECK_EXCEPTION(optimizeBatch({graph}, {initial}), std::invalid_argument);
 }
 
@@ -1979,6 +1985,118 @@ TEST(BatchedLM, IndependentRetries) {
   CHECK(batch.diagnostics[1].lambdaAttempts > 1);
   CHECK(batch.diagnostics[1].termination ==
         SparseLevenbergMarquardtTerminationReason::LambdaUpperBound);
+}
+
+// Custom nonlinear factor that linearizes directly to a HessianFactor and
+// does NOT override dim() (modeling gtsam_points ICP/GICP/VGICP factors).
+class NonlinearPoint2HessianFactor : public NonlinearFactor {
+ public:
+  NonlinearPoint2HessianFactor(Key key1, Key key2, const Point2& measured,
+                               const Matrix2& infoMat)
+      : NonlinearFactor(KeyVector{key1, key2}),
+        measured_(measured),
+        info_(infoMat) {}
+
+  size_t dim() const override { return 0; }
+
+  double error(const Values& c) const override {
+    const Point2 p1 = c.at<Point2>(keys()[0]);
+    const Point2 p2 = c.at<Point2>(keys()[1]);
+    const Vector2 r = (p2 - p1) - measured_;
+    return 0.5 * r.transpose() * info_ * r;
+  }
+
+  GaussianFactor::shared_ptr linearize(const Values& c) const override {
+    const Point2 p1 = c.at<Point2>(keys()[0]);
+    const Point2 p2 = c.at<Point2>(keys()[1]);
+    const Vector2 r = (p2 - p1) - measured_;
+    // r(p1 + d1, p2 + d2) = r + d2 - d1 -> J1 = -I, J2 = +I
+    const Matrix2 G11 = info_;
+    const Matrix2 G12 = -info_;
+    const Matrix2 G22 = info_;
+    const Vector2 g1 = info_ * r;
+    const Vector2 g2 = -info_ * r;
+    const double f = r.transpose() * info_ * r;
+    return std::make_shared<HessianFactor>(keys()[0], keys()[1], G11, G12, g1,
+                                           G22, g2, f);
+  }
+
+  NonlinearFactor::shared_ptr clone() const override {
+    return std::make_shared<NonlinearPoint2HessianFactor>(*this);
+  }
+
+ private:
+  Point2 measured_;
+  Matrix2 info_;
+};
+
+TEST(SparseLevenbergMarquardt, MixedJacobianAndHessianFactorsMatchCpu) {
+  if (!CanRunSparseLevenbergMarquardt()) return;
+  NonlinearFactorGraph graph;
+  Values initial;
+  initial.insert(0, Point2(0.4, -0.3));
+  initial.insert(1, Point2(1.5, 0.7));
+  initial.insert(2, Point2(2.8, -0.5));
+
+  // JacobianFactor prior on key 0
+  graph.addPrior(0, Point2(0.0, 0.0), noiseModel::Isotropic::Sigma(2, 0.1));
+  // HessianFactor between (0, 1) and (1, 2)
+  Matrix2 info1 = Matrix2::Zero();
+  info1 << 10.0, 2.0, 2.0, 8.0;
+  Matrix2 info2 = Matrix2::Zero();
+  info2 << 5.0, -1.0, -1.0, 6.0;
+  graph.add(std::make_shared<NonlinearPoint2HessianFactor>(
+      0, 1, Point2(1.0, 0.5), info1));
+  graph.add(std::make_shared<NonlinearPoint2HessianFactor>(
+      1, 2, Point2(1.0, -0.5), info2));
+  // Another JacobianFactor prior on key 2
+  graph.addPrior(2, Point2(2.1, 0.1), noiseModel::Isotropic::Sigma(2, 0.5));
+
+  SparseLevenbergMarquardtParams params;
+  params.linear.backend = LinearSolverType::Cudss;
+  params.fallbackOnUnsupported = false;
+  SparseLevenbergMarquardtOptimizer optimizer(graph, initial, params);
+  const Values gpuSolved = optimizer.optimize();
+  EXPECT(optimizer.result().backend == SparseLevenbergMarquardtBackend::Device);
+
+  const Values cpuSolved =
+      LevenbergMarquardtOptimizer(graph, initial, params).optimize();
+  EXPECT(assert_equal(cpuSolved, gpuSolved, 1e-8));
+  DOUBLES_EQUAL(graph.error(cpuSolved), optimizer.error(), 1e-10);
+
+}
+
+TEST(SparseLevenbergMarquardt, PureHessianFactorsMatchCpu) {
+  if (!CanRunSparseLevenbergMarquardt()) return;
+  NonlinearFactorGraph graph;
+  Values initial;
+  initial.insert(0, Point2(0.5, -0.4));
+  initial.insert(1, Point2(1.8, 0.9));
+
+  // Pure HessianFactor graph (zero Jacobian rows!)
+  Matrix2 priorInfo = Matrix2::Identity() * 20.0;
+  Vector2 p0Target(0.0, 0.0);
+  auto priorHf = std::make_shared<HessianFactor>(
+      0, priorInfo, priorInfo * (p0Target - initial.at<Point2>(0)),
+      (p0Target - initial.at<Point2>(0)).squaredNorm() * 20.0);
+  graph.add(LinearContainerFactor(priorHf, initial));
+
+  Matrix2 edgeInfo;
+  edgeInfo << 12.0, 3.0, 3.0, 9.0;
+  graph.add(std::make_shared<NonlinearPoint2HessianFactor>(
+      0, 1, Point2(1.0, 0.5), edgeInfo));
+
+  SparseLevenbergMarquardtParams params;
+  params.linear.backend = LinearSolverType::Cudss;
+  params.fallbackOnUnsupported = false;
+  SparseLevenbergMarquardtOptimizer optimizer(graph, initial, params);
+  const Values gpuSolved = optimizer.optimize();
+  EXPECT(optimizer.result().backend == SparseLevenbergMarquardtBackend::Device);
+
+  const Values cpuSolved =
+      LevenbergMarquardtOptimizer(graph, initial, params).optimize();
+  EXPECT(assert_equal(cpuSolved, gpuSolved, 1e-8));
+  DOUBLES_EQUAL(graph.error(cpuSolved), optimizer.error(), 1e-10);
 }
 
 }  // namespace sparse_lm_fixture

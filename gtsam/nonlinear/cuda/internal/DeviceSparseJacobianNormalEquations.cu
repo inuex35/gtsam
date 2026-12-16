@@ -151,7 +151,9 @@ void checkCusparse(cusparseStatus_t status, const char* stage) {
 }
 
 void validatePositivePlan(const SparseJacobianPlan& plan) {
-  if (plan.rows() <= 0 || plan.columns() <= 0 || plan.nonzeros() <= 0) {
+  const bool hasJac = plan.rows() > 0 && plan.nonzeros() > 0;
+  const bool hasHess = plan.hasHessianFactors() && plan.hessianNonzeros() > 0;
+  if (plan.columns() <= 0 || (!hasJac && !hasHess)) {
     throw std::invalid_argument(
         "DeviceSparseJacobianNormalEquations positive rows, columns, and "
         "nonzeros are required");
@@ -161,7 +163,8 @@ void validatePositivePlan(const SparseJacobianPlan& plan) {
 void validateDiscoveredPattern(int rows, int expectedNonzeros,
                                const std::vector<int>& rowPointers,
                                const std::vector<int>& columnIndices,
-                               std::vector<int>* diagonalOffsets) {
+                               std::vector<int>* diagonalOffsets,
+                               bool requireFullDiagonal = true) {
   if (rowPointers.size() != static_cast<size_t>(rows) + 1 ||
       columnIndices.size() != static_cast<size_t>(expectedNonzeros) ||
       rowPointers.front() != 0 || rowPointers.back() != expectedNonzeros) {
@@ -191,7 +194,8 @@ void validateDiscoveredPattern(int rows, int expectedNonzeros,
         (*diagonalOffsets)[static_cast<size_t>(row)] = index;
       }
     }
-    if ((*diagonalOffsets)[static_cast<size_t>(row)] < 0) {
+    if (requireFullDiagonal &&
+        (*diagonalOffsets)[static_cast<size_t>(row)] < 0) {
       throw std::runtime_error(
           "cuSPARSE SpGEMM discovery omitted a scalar diagonal entry");
     }
@@ -276,6 +280,44 @@ __global__ void newErrorTermsKernel(const double* jDelta, const double* rhs,
   }
 }
 
+__global__ void scatterAddKernel(const double* src, const int* dstMap,
+                                 int count, double* dst) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    dst[dstMap[idx]] += src[idx];
+  }
+}
+
+__global__ void vectorAddKernel(const double* src, int count, double* dst) {
+  const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < count) {
+    dst[idx] += src[idx];
+  }
+}
+
+__global__ void addScalarKernel(double value, double* dst) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    *dst += value;
+  }
+}
+
+__global__ void hessianModelErrorTermsKernel(const double* delta,
+                                             const double* hDelta,
+                                             const double* linear, int columns,
+                                             double* terms) {
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col < columns) {
+    terms[col] = 0.5 * delta[col] * hDelta[col] - linear[col] * delta[col];
+  }
+}
+
+__global__ void addHessianModelErrorKernel(const double* reducedSum,
+                                           double halfConstant, double* dst) {
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    *dst += (*reducedSum) + halfConstant;
+  }
+}
+
 int kernelGridSize(int count) {
   return count / kKernelBlockSize + (count % kKernelBlockSize != 0);
 }
@@ -301,6 +343,81 @@ struct DiscoveredPattern {
   std::vector<int> columnIndices;
   std::vector<int> diagonalOffsets;
 };
+
+struct MergedNormalPattern {
+  DiscoveredPattern total;
+  std::vector<int> jtjToTotalMap;
+  std::vector<int> hessToTotalMap;
+};
+
+MergedNormalPattern mergeNormalPatterns(
+    int columns, const DiscoveredPattern& jtj,
+    const std::vector<int>& hessRowPtr, const std::vector<int>& hessColIdx) {
+  MergedNormalPattern merged;
+  merged.total.rowPointers.assign(static_cast<size_t>(columns) + 1, 0);
+  merged.total.diagonalOffsets.assign(static_cast<size_t>(columns), -1);
+  merged.jtjToTotalMap.resize(jtj.columnIndices.size());
+  merged.hessToTotalMap.resize(hessColIdx.size());
+
+  const bool hasJtj = !jtj.rowPointers.empty() &&
+                      jtj.rowPointers.size() == static_cast<size_t>(columns) + 1;
+  for (int row = 0; row < columns; ++row) {
+    const int jBegin = hasJtj ? jtj.rowPointers[static_cast<size_t>(row)] : 0;
+    const int jEnd = hasJtj ? jtj.rowPointers[static_cast<size_t>(row + 1)] : 0;
+    const int hBegin = hessRowPtr[static_cast<size_t>(row)];
+    const int hEnd = hessRowPtr[static_cast<size_t>(row + 1)];
+
+    int jIdx = jBegin;
+    int hIdx = hBegin;
+    bool sawDiag = false;
+    while (jIdx < jEnd || hIdx < hEnd) {
+      int col = 0;
+      if (jIdx < jEnd && hIdx < hEnd) {
+        const int jc = jtj.columnIndices[static_cast<size_t>(jIdx)];
+        const int hc = hessColIdx[static_cast<size_t>(hIdx)];
+        if (jc < hc) {
+          col = jc;
+        } else {
+          col = hc;
+        }
+      } else if (jIdx < jEnd) {
+        col = jtj.columnIndices[static_cast<size_t>(jIdx)];
+      } else {
+        col = hessColIdx[static_cast<size_t>(hIdx)];
+      }
+
+      if (!sawDiag && col > row) {
+        merged.total.diagonalOffsets[static_cast<size_t>(row)] =
+            static_cast<int>(merged.total.columnIndices.size());
+        merged.total.columnIndices.push_back(row);
+        sawDiag = true;
+      }
+
+      const int totalOff = static_cast<int>(merged.total.columnIndices.size());
+      merged.total.columnIndices.push_back(col);
+      if (col == row) {
+        merged.total.diagonalOffsets[static_cast<size_t>(row)] = totalOff;
+        sawDiag = true;
+      }
+      if (jIdx < jEnd && jtj.columnIndices[static_cast<size_t>(jIdx)] == col) {
+        merged.jtjToTotalMap[static_cast<size_t>(jIdx)] = totalOff;
+        ++jIdx;
+      }
+      if (hIdx < hEnd && hessColIdx[static_cast<size_t>(hIdx)] == col) {
+        merged.hessToTotalMap[static_cast<size_t>(hIdx)] = totalOff;
+        ++hIdx;
+      }
+    }
+    if (!sawDiag) {
+      merged.total.diagonalOffsets[static_cast<size_t>(row)] =
+          static_cast<int>(merged.total.columnIndices.size());
+      merged.total.columnIndices.push_back(row);
+    }
+    merged.total.rowPointers[static_cast<size_t>(row + 1)] =
+        static_cast<int>(merged.total.columnIndices.size());
+  }
+  return merged;
+}
 
 struct DiscoveryResources {
   cusparseSpMatDescr_t h = nullptr;
@@ -351,6 +468,27 @@ struct DeviceSparseJacobianNormalEquations::Impl {
   cusparseDnVecDescr_t deltaDescriptor = nullptr;
   cusparseDnVecDescr_t jDeltaDescriptor = nullptr;
   cusparseSpGEMMDescr_t reuseDescriptor = nullptr;
+
+  // Optional HessianFactor device staging and union-CSR merge buffers.
+  bool hasHessian = false;
+  int hessianNonzeros = 0;
+  double hostHessianConstant = 0.0;
+  DeviceArray<int> hessRowPointers;
+  DeviceArray<int> hessColIndices;
+  DeviceArray<double> hessValues;
+  DeviceArray<double> hessLinear;
+  DeviceArray<double> hessDelta;
+  DeviceArray<double> hessModelTerms;
+  DeviceArray<double> hessModelError;
+  DeviceArray<unsigned char> hessSpmvBuffer;
+  DeviceArray<unsigned char> hessReductionBuffer;
+  DeviceArray<int> jtjToTotalMap;
+  DeviceArray<int> hessToTotalMap;
+  DeviceArray<int> jtjRowPointers;
+  DeviceArray<int> jtjColIndices;
+  DeviceArray<double> jtjValues;
+  cusparseSpMatDescr_t hessDescriptor = nullptr;
+  cusparseDnVecDescr_t hessDeltaDescriptor = nullptr;
 
   DeviceNormalSolverBackend backend = DeviceNormalSolverBackend::Cudss;
   DeviceNormalSolverOptions solverOptions;
@@ -449,6 +587,8 @@ struct DeviceSparseJacobianNormalEquations::Impl {
     // backing allocation alive until the fixed stream has stopped using it.
     cudaStreamSynchronize(stream);
     destroyPendingEventsNoThrow();
+    if (hessDeltaDescriptor) cusparseDestroyDnVec(hessDeltaDescriptor);
+    if (hessDescriptor) cusparseDestroySpMat(hessDescriptor);
     if (reuseDescriptor) cusparseSpGEMM_destroyDescr(reuseDescriptor);
     if (jDeltaDescriptor) cusparseDestroyDnVec(jDeltaDescriptor);
     if (deltaDescriptor) cusparseDestroyDnVec(deltaDescriptor);
@@ -600,19 +740,21 @@ struct DeviceSparseJacobianNormalEquations::Impl {
 
   void validatePointers() const {
     const bool cudssMode = backend == DeviceNormalSolverBackend::Cudss;
+    const bool hasJac = jacobianRows > 0;
     const bool sharedSizesMatch =
-        jRowPointers.size() == static_cast<size_t>(jacobianRows) + 1 &&
-        jColumnIndices.size() == static_cast<size_t>(jacobianNonzeros) &&
-        jValues.size() == static_cast<size_t>(jacobianNonzeros) &&
-        b.size() == static_cast<size_t>(jacobianRows) &&
-        jtRowPointers.size() == static_cast<size_t>(jacobianColumns) + 1 &&
-        jtColumnIndices.size() == static_cast<size_t>(jacobianNonzeros) &&
-        jtValues.size() == static_cast<size_t>(jacobianNonzeros) &&
+        (!hasJac ||
+         (jRowPointers.size() == static_cast<size_t>(jacobianRows) + 1 &&
+          jColumnIndices.size() == static_cast<size_t>(jacobianNonzeros) &&
+          jValues.size() == static_cast<size_t>(jacobianNonzeros) &&
+          b.size() == static_cast<size_t>(jacobianRows) &&
+          jtRowPointers.size() == static_cast<size_t>(jacobianColumns) + 1 &&
+          jtColumnIndices.size() == static_cast<size_t>(jacobianNonzeros) &&
+          jtValues.size() == static_cast<size_t>(jacobianNonzeros) &&
+          jDelta.size() == static_cast<size_t>(jacobianRows) &&
+          squaredTerms.size() == static_cast<size_t>(jacobianRows))) &&
         undampedDiagonal.size() == static_cast<size_t>(jacobianColumns) &&
         dampingDiagonal.size() == static_cast<size_t>(jacobianColumns) &&
         delta.size() == static_cast<size_t>(jacobianColumns) &&
-        jDelta.size() == static_cast<size_t>(jacobianRows) &&
-        squaredTerms.size() == static_cast<size_t>(jacobianRows) &&
         oldError.size() == 1 && newError.size() == 1 &&
         downloadedDelta.size() == static_cast<size_t>(jacobianColumns) &&
         downloadedErrors.size() == 2;
@@ -651,14 +793,16 @@ struct DeviceSparseJacobianNormalEquations::Impl {
                   pointers.reuseBuffer4 == reuseBuffer4.data() &&
                   pointers.reuseBuffer5 == reuseBuffer5.data()
             : pointers.g == gradient.data();
-    const bool sharedDescriptorsValid = handle && jDescriptor &&
-                                        jtDescriptor && bDescriptor &&
-                                        gDescriptor && deltaDescriptor &&
-                                        jDeltaDescriptor;
+    const bool sharedDescriptorsValid =
+        handle && deltaDescriptor &&
+        (!hasJac || (jDescriptor && jtDescriptor && bDescriptor &&
+                     gDescriptor && jDeltaDescriptor)) &&
+        (!hasHessian || (hessDescriptor && hessDeltaDescriptor));
     const bool backendDescriptorsValid =
         cudssMode
-            ? (solverOptions.groupAssembly ? !spanOffsets.empty()
-                                           : hDescriptor && reuseDescriptor)
+            ? (solverOptions.groupAssembly
+                   ? !spanOffsets.empty()
+                   : (!hasJac || (hDescriptor && reuseDescriptor)))
             : pcgSolver.has_value();
     if (!sharedSizesMatch || !backendSizesMatch || !sharedPointersMatch ||
         !backendPointersMatch || !sharedDescriptorsValid ||
@@ -783,6 +927,8 @@ struct DeviceSparseJacobianNormalEquations::Impl {
   DiscoveredPattern discoverNormalPattern();
   void prepareBatchAssembly(const SparseJacobianPlan& plan);
   void createStableNormalStorage(const DiscoveredPattern& discovered);
+  void createMergedNormalStorage(const SparseJacobianPlan& plan,
+                                 const DiscoveredPattern& jtjDiscovered);
   void createSpmvResources();
   void setup(const SparseJacobianPlan& plan, bool batchPcg, const Impl* source);
   void setupPcgStorage(const Impl* source);
@@ -910,7 +1056,8 @@ DeviceSparseJacobianNormalEquations::Impl::discoverNormalPattern() {
     checkRuntimeStatus(cudaStreamSynchronize(stream),
               "discovery H pattern download synchronization");
     validateDiscoveredPattern(jacobianColumns, hNonzeros, pattern.rowPointers,
-                              pattern.columnIndices, &pattern.diagonalOffsets);
+                              pattern.columnIndices, &pattern.diagonalOffsets,
+                              !hasHessian);
     return pattern;
   } catch (...) {
     // Locals are declared outside the try and remain alive for this sync.
@@ -1082,55 +1229,199 @@ void DeviceSparseJacobianNormalEquations::Impl::createStableNormalStorage(
 #endif
 }
 
+void DeviceSparseJacobianNormalEquations::Impl::createMergedNormalStorage(
+    const SparseJacobianPlan& plan, const DiscoveredPattern& jtjDiscovered) {
+#if GTSAM_CUSPARSE_HAS_SPGEMM_REUSE
+  const MergedNormalPattern merged =
+      mergeNormalPatterns(jacobianColumns, jtjDiscovered,
+                          plan.hessianRowPointers(),
+                          plan.hessianColumnIndices());
+
+  normalEquations.uploadPattern(jacobianColumns, merged.total.rowPointers,
+                                merged.total.columnIndices, stream);
+  hDiagonalOffsets.upload(merged.total.diagonalOffsets, stream);
+  undampedDiagonal.resize(static_cast<size_t>(jacobianColumns));
+  dampingDiagonal.resize(static_cast<size_t>(jacobianColumns));
+  undampedDiagonal.zero(stream);
+  dampingDiagonal.zero(stream);
+  normalEquations.zero(stream);
+
+  hessRowPointers.upload(plan.hessianRowPointers(), stream);
+  hessColIndices.upload(plan.hessianColumnIndices(), stream);
+  hessValues.resize(static_cast<size_t>(hessianNonzeros));
+  hessValues.zero(stream);
+  hessLinear.resize(static_cast<size_t>(jacobianColumns));
+  hessLinear.zero(stream);
+  hessDelta.resize(static_cast<size_t>(jacobianColumns));
+  hessDelta.zero(stream);
+  hessModelTerms.resize(static_cast<size_t>(jacobianColumns));
+  hessModelTerms.zero(stream);
+  hessModelError.resize(1);
+  hessModelError.zero(stream);
+  hessToTotalMap.upload(merged.hessToTotalMap, stream);
+
+  checkCusparse(
+      cusparseCreateCsr(&hessDescriptor, jacobianColumns, jacobianColumns,
+                        hessianNonzeros, hessRowPointers.data(),
+                        hessColIndices.data(), hessValues.data(),
+                        CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                        CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F),
+      "Hessian CSR descriptor creation");
+  checkCusparse(cusparseCreateDnVec(&hessDeltaDescriptor, jacobianColumns,
+                                    hessDelta.data(), CUDA_R_64F),
+                "H_hess*delta dense-vector descriptor creation");
+
+  if (jacobianRows > 0) {
+    jtjRowPointers.upload(jtjDiscovered.rowPointers, stream);
+    jtjColIndices.upload(jtjDiscovered.columnIndices, stream);
+    jtjValues.resize(jtjDiscovered.columnIndices.size());
+    jtjValues.zero(stream);
+    jtjToTotalMap.upload(merged.jtjToTotalMap, stream);
+
+    checkCusparse(cusparseCreateCsr(
+                      &hDescriptor, jacobianColumns, jacobianColumns, 0,
+                      jtjRowPointers.data(), nullptr, nullptr,
+                      CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                      CUSPARSE_INDEX_BASE_ZERO, CUDA_R_64F),
+                  "merged JTJ descriptor creation");
+    checkCusparse(cusparseSpGEMM_createDescr(&reuseDescriptor),
+                  "merged JTJ reuse descriptor creation");
+
+    size_t bufferSize1 = 0;
+    checkCusparse(cusparseSpGEMMreuse_workEstimation(
+                      handle, kNoTranspose, kNoTranspose, jtDescriptor,
+                      jDescriptor, hDescriptor, kSpGemmAlgorithm,
+                      reuseDescriptor, &bufferSize1, nullptr),
+                  "merged reuse work-estimation query");
+    reuseBuffer1.resize(bufferSize1);
+    checkCusparse(cusparseSpGEMMreuse_workEstimation(
+                      handle, kNoTranspose, kNoTranspose, jtDescriptor,
+                      jDescriptor, hDescriptor, kSpGemmAlgorithm,
+                      reuseDescriptor, &bufferSize1, reuseBuffer1.data()),
+                  "merged reuse work-estimation execute");
+
+    size_t bufferSize2 = 0, bufferSize3 = 0, bufferSize4 = 0;
+    checkCusparse(
+        cusparseSpGEMMreuse_nnz(handle, kNoTranspose, kNoTranspose,
+                                jtDescriptor, jDescriptor, hDescriptor,
+                                kSpGemmAlgorithm, reuseDescriptor, &bufferSize2,
+                                nullptr, &bufferSize3, nullptr, &bufferSize4,
+                                nullptr),
+        "merged reuse-nnz query");
+    reuseBuffer2.resize(bufferSize2);
+    reuseBuffer3.resize(bufferSize3);
+    reuseBuffer4.resize(bufferSize4);
+    checkCusparse(
+        cusparseSpGEMMreuse_nnz(handle, kNoTranspose, kNoTranspose,
+                                jtDescriptor, jDescriptor, hDescriptor,
+                                kSpGemmAlgorithm, reuseDescriptor, &bufferSize2,
+                                reuseBuffer2.data(), &bufferSize3,
+                                reuseBuffer3.data(), &bufferSize4,
+                                reuseBuffer4.data()),
+        "merged reuse-nnz execute");
+
+    checkCusparse(cusparseCsrSetPointers(hDescriptor, jtjRowPointers.data(),
+                                         jtjColIndices.data(),
+                                         jtjValues.data()),
+                  "merged JTJ pointer binding");
+
+    size_t bufferSize5 = 0;
+    checkCusparse(cusparseSpGEMMreuse_copy(
+                      handle, kNoTranspose, kNoTranspose, jtDescriptor,
+                      jDescriptor, hDescriptor, kSpGemmAlgorithm,
+                      reuseDescriptor, &bufferSize5, nullptr),
+                  "merged reuse-copy query");
+    reuseBuffer5.resize(bufferSize5);
+    checkCusparse(cusparseSpGEMMreuse_copy(
+                      handle, kNoTranspose, kNoTranspose, jtDescriptor,
+                      jDescriptor, hDescriptor, kSpGemmAlgorithm,
+                      reuseDescriptor, &bufferSize5, reuseBuffer5.data()),
+                  "merged reuse-copy execute");
+    checkRuntimeStatus(cudaStreamSynchronize(stream),
+                       "merged JTJ setup synchronization");
+    reuseBuffer1.reset();
+    reuseBuffer2.reset();
+    reuseBuffer3.reset();
+  }
+#else
+  (void)plan;
+  (void)jtjDiscovered;
+  throw std::runtime_error("cuSPARSE SpGEMMreuse support was not configured");
+#endif
+}
+
 void DeviceSparseJacobianNormalEquations::Impl::createSpmvResources() {
   const size_t structureSpan = beginEventSpan(&profile->structureSetup);
   delta.resize(static_cast<size_t>(jacobianColumns));
-  jDelta.resize(static_cast<size_t>(jacobianRows));
-  squaredTerms.resize(static_cast<size_t>(jacobianRows));
   oldError.resize(1);
   newError.resize(1);
   delta.zero(stream);
-  jDelta.zero(stream);
-  squaredTerms.zero(stream);
   oldError.zero(stream);
   newError.zero(stream);
 
-  checkCusparse(
-      cusparseCreateDnVec(&bDescriptor, jacobianRows, b.data(), CUDA_R_64F),
-      "b dense-vector descriptor creation");
-  double* gStorage = backend == DeviceNormalSolverBackend::Cudss
-                         ? normalEquations.rhs().data()
-                         : gradient.data();
-  checkCusparse(cusparseCreateDnVec(&gDescriptor, jacobianColumns, gStorage,
-                                    CUDA_R_64F),
-                "g dense-vector descriptor creation");
   checkCusparse(cusparseCreateDnVec(&deltaDescriptor, jacobianColumns,
                                     delta.data(), CUDA_R_64F),
                 "delta dense-vector descriptor creation");
-  checkCusparse(cusparseCreateDnVec(&jDeltaDescriptor, jacobianRows,
-                                    jDelta.data(), CUDA_R_64F),
-                "J*delta dense-vector descriptor creation");
 
-  size_t transposeMultiplyBytes = 0;
-  checkCusparse(
-      cusparseSpMV_bufferSize(handle, kNoTranspose, &kAlpha, jtDescriptor,
-                              bDescriptor, &kBeta, gDescriptor, CUDA_R_64F,
-                              kSpMvAlgorithm, &transposeMultiplyBytes),
-      "JT*b SpMV workspace query");
-  size_t forwardMultiplyBytes = 0;
-  checkCusparse(cusparseSpMV_bufferSize(handle, kNoTranspose, &kAlpha,
-                                        jDescriptor, deltaDescriptor, &kBeta,
-                                        jDeltaDescriptor, CUDA_R_64F,
-                                        kSpMvAlgorithm, &forwardMultiplyBytes),
-                "J*delta SpMV workspace query");
-  spmvBuffer.resize(std::max(transposeMultiplyBytes, forwardMultiplyBytes));
+  if (jacobianRows > 0) {
+    jDelta.resize(static_cast<size_t>(jacobianRows));
+    squaredTerms.resize(static_cast<size_t>(jacobianRows));
+    jDelta.zero(stream);
+    squaredTerms.zero(stream);
 
-  size_t cubReductionBytes = 0;
-  checkRuntimeStatus(
-      cub::DeviceReduce::Sum(nullptr, cubReductionBytes, squaredTerms.data(),
-                             oldError.data(), jacobianRows, stream),
-      "CUB model-error reduction workspace query");
-  cubReductionBuffer.resize(cubReductionBytes);
+    checkCusparse(
+        cusparseCreateDnVec(&bDescriptor, jacobianRows, b.data(), CUDA_R_64F),
+        "b dense-vector descriptor creation");
+    double* gStorage = backend == DeviceNormalSolverBackend::Cudss
+                           ? normalEquations.rhs().data()
+                           : gradient.data();
+    checkCusparse(cusparseCreateDnVec(&gDescriptor, jacobianColumns, gStorage,
+                                      CUDA_R_64F),
+                  "g dense-vector descriptor creation");
+    checkCusparse(cusparseCreateDnVec(&jDeltaDescriptor, jacobianRows,
+                                      jDelta.data(), CUDA_R_64F),
+                  "J*delta dense-vector descriptor creation");
+
+    size_t transposeMultiplyBytes = 0;
+    checkCusparse(
+        cusparseSpMV_bufferSize(handle, kNoTranspose, &kAlpha, jtDescriptor,
+                                bDescriptor, &kBeta, gDescriptor, CUDA_R_64F,
+                                kSpMvAlgorithm, &transposeMultiplyBytes),
+        "JT*b SpMV workspace query");
+    size_t forwardMultiplyBytes = 0;
+    checkCusparse(
+        cusparseSpMV_bufferSize(handle, kNoTranspose, &kAlpha, jDescriptor,
+                                deltaDescriptor, &kBeta, jDeltaDescriptor,
+                                CUDA_R_64F, kSpMvAlgorithm,
+                                &forwardMultiplyBytes),
+        "J*delta SpMV workspace query");
+    spmvBuffer.resize(std::max(transposeMultiplyBytes, forwardMultiplyBytes));
+
+    size_t cubReductionBytes = 0;
+    checkRuntimeStatus(
+        cub::DeviceReduce::Sum(nullptr, cubReductionBytes, squaredTerms.data(),
+                               oldError.data(), jacobianRows, stream),
+        "CUB model-error reduction workspace query");
+    cubReductionBuffer.resize(cubReductionBytes);
+  }
+
+  if (hasHessian) {
+    size_t hessSpmvBytes = 0;
+    checkCusparse(
+        cusparseSpMV_bufferSize(handle, kNoTranspose, &kAlpha, hessDescriptor,
+                                deltaDescriptor, &kBeta, hessDeltaDescriptor,
+                                CUDA_R_64F, kSpMvAlgorithm, &hessSpmvBytes),
+        "H_hess*delta SpMV workspace query");
+    hessSpmvBuffer.resize(hessSpmvBytes);
+
+    size_t hessRedBytes = 0;
+    checkRuntimeStatus(
+        cub::DeviceReduce::Sum(nullptr, hessRedBytes, hessModelTerms.data(),
+                               hessModelError.data(), jacobianColumns, stream),
+        "CUB Hessian model-error reduction workspace query");
+    hessReductionBuffer.resize(hessRedBytes);
+  }
+
   endEventSpan(structureSpan);
   downloadedDelta.resize(static_cast<size_t>(jacobianColumns));
   downloadedErrors.resize(2);
@@ -1163,11 +1454,31 @@ void DeviceSparseJacobianNormalEquations::Impl::setup(
     checkCusparse(cusparseSetPointerMode(handle, CUSPARSE_POINTER_MODE_HOST),
                   "host pointer-mode selection");
 
-    createJacobianStorage(plan, batchPcg);
+    hasHessian = plan.hasHessianFactors();
+    hessianNonzeros = plan.hessianNonzeros();
+    jacobianRows = plan.rows();
+    jacobianColumns = plan.columns();
+    jacobianNonzeros = plan.nonzeros();
+    jacobianStructuralFingerprint = plan.structuralFingerprint();
+    if (hasHessian && backend != DeviceNormalSolverBackend::Cudss) {
+      throw std::invalid_argument(
+          "DeviceSparseJacobianNormalEquations HessianFactor requires cuDSS "
+          "backend");
+    }
+    if (jacobianRows > 0) {
+      createJacobianStorage(plan, batchPcg);
+    }
     if (backend == DeviceNormalSolverBackend::Cudss) {
-      discovered = discoverNormalPattern();
-      createStableNormalStorage(discovered);
-      if (solverOptions.groupAssembly) prepareBatchAssembly(plan);
+      if (hasHessian) {
+        if (jacobianRows > 0) {
+          discovered = discoverNormalPattern();
+        }
+        createMergedNormalStorage(plan, discovered);
+      } else {
+        discovered = discoverNormalPattern();
+        createStableNormalStorage(discovered);
+        if (solverOptions.groupAssembly) prepareBatchAssembly(plan);
+      }
     } else {
       setupPcgStorage(source);
     }
@@ -1206,8 +1517,12 @@ void DeviceSparseJacobianNormalEquations::Impl::validateHost(
         "DeviceSparseJacobianNormalEquations host structural fingerprint "
         "does not match the initialized plan");
   }
+  const size_t expectedHessLin =
+      hasHessian ? static_cast<size_t>(jacobianColumns) : 0;
   if (host.valuesSize() != static_cast<size_t>(jacobianNonzeros) ||
-      host.rhsSize() != static_cast<size_t>(jacobianRows)) {
+      host.rhsSize() != static_cast<size_t>(jacobianRows) ||
+      host.hessianValuesSize() != static_cast<size_t>(hessianNonzeros) ||
+      host.hessianLinearSize() != expectedHessLin) {
     throw std::invalid_argument(
         "DeviceSparseJacobianNormalEquations host numerical sizes do not "
         "match the initialized plan");
@@ -1219,16 +1534,35 @@ void DeviceSparseJacobianNormalEquations::Impl::uploadInto(
     DeviceArray<double>& rhs, DeviceSparseJacobianProfile& lane) {
   try {
     const size_t numericUploadSpan = beginEventSpan(&lane.numericH2d);
-    checkRuntimeStatus(cudaMemcpyAsync(values.data(), host.valuesData(),
-                                       sizeof(double) * host.valuesSize(),
-                                       cudaMemcpyHostToDevice, stream),
-                       "J values upload");
-    checkRuntimeStatus(cudaMemcpyAsync(rhs.data(), host.rhsData(),
-                                       sizeof(double) * host.rhsSize(),
-                                       cudaMemcpyHostToDevice, stream),
-                       "b upload");
-    lane.numericH2dBytes +=
-        sizeof(double) * (host.valuesSize() + host.rhsSize());
+    if (jacobianRows > 0) {
+      checkRuntimeStatus(cudaMemcpyAsync(values.data(), host.valuesData(),
+                                         sizeof(double) * host.valuesSize(),
+                                         cudaMemcpyHostToDevice, stream),
+                         "J values upload");
+      checkRuntimeStatus(cudaMemcpyAsync(rhs.data(), host.rhsData(),
+                                         sizeof(double) * host.rhsSize(),
+                                         cudaMemcpyHostToDevice, stream),
+                         "b upload");
+      lane.numericH2dBytes +=
+          sizeof(double) * (host.valuesSize() + host.rhsSize());
+    }
+    if (hasHessian) {
+      if (hessianNonzeros > 0) {
+        checkRuntimeStatus(
+            cudaMemcpyAsync(hessValues.data(), host.hessianValuesData(),
+                            sizeof(double) * host.hessianValuesSize(),
+                            cudaMemcpyHostToDevice, stream),
+            "H_hess values upload");
+      }
+      checkRuntimeStatus(
+          cudaMemcpyAsync(hessLinear.data(), host.hessianLinearData(),
+                          sizeof(double) * host.hessianLinearSize(),
+                          cudaMemcpyHostToDevice, stream),
+          "H_hess linear upload");
+      hostHessianConstant = host.hessianConstant();
+      lane.numericH2dBytes +=
+          sizeof(double) * (host.hessianValuesSize() + host.hessianLinearSize());
+    }
     endEventSpan(numericUploadSpan);
   } catch (...) {
     // A successful first copy still references the caller's pinned storage.
@@ -1252,32 +1586,59 @@ void DeviceSparseJacobianNormalEquations::Impl::form(
   dampingPrepared = false;
   attemptReady = false;
   try {
-    size_t stageSpan = beginEventSpan(&profile->transposeUpdate);
-    transposeJacobian();
-    endEventSpan(stageSpan);
-
-    if (backend == DeviceNormalSolverBackend::Cudss) {
-      stageSpan = beginEventSpan(&profile->normalJtJ);
-#if GTSAM_CUSPARSE_HAS_SPGEMM_REUSE
-      checkCusparse(
-          cusparseSpGEMMreuse_compute(handle, kNoTranspose, kNoTranspose,
-                                      &kAlpha, jtDescriptor, jDescriptor,
-                                      &kBeta, hDescriptor, CUDA_R_64F,
-                                      kSpGemmAlgorithm, reuseDescriptor),
-          "stable H reuse-compute");
-#else
-      throw std::runtime_error(
-          "cuSPARSE SpGEMMreuse support was not configured");
-#endif
+    size_t stageSpan = kNoEventSpan;
+    if (jacobianRows > 0) {
+      stageSpan = beginEventSpan(&profile->transposeUpdate);
+      transposeJacobian();
       endEventSpan(stageSpan);
+
+      if (backend == DeviceNormalSolverBackend::Cudss) {
+        stageSpan = beginEventSpan(&profile->normalJtJ);
+#if GTSAM_CUSPARSE_HAS_SPGEMM_REUSE
+        checkCusparse(
+            cusparseSpGEMMreuse_compute(handle, kNoTranspose, kNoTranspose,
+                                        &kAlpha, jtDescriptor, jDescriptor,
+                                        &kBeta, hDescriptor, CUDA_R_64F,
+                                        kSpGemmAlgorithm, reuseDescriptor),
+            "stable H reuse-compute");
+#else
+        throw std::runtime_error(
+            "cuSPARSE SpGEMMreuse support was not configured");
+#endif
+        endEventSpan(stageSpan);
+      }
+
+      stageSpan = beginEventSpan(&profile->normalJtb);
+      checkCusparse(cusparseSpMV(handle, kNoTranspose, &kAlpha, jtDescriptor,
+                                 bDescriptor, &kBeta, gDescriptor, CUDA_R_64F,
+                                 kSpMvAlgorithm, spmvBuffer.data()),
+                    "JT*b SpMV");
+      endEventSpan(stageSpan);
+    } else if (backend == DeviceNormalSolverBackend::Cudss) {
+      normalEquations.rhs().zero(stream);
     }
 
-    stageSpan = beginEventSpan(&profile->normalJtb);
-    checkCusparse(cusparseSpMV(handle, kNoTranspose, &kAlpha, jtDescriptor,
-                               bDescriptor, &kBeta, gDescriptor, CUDA_R_64F,
-                               kSpMvAlgorithm, spmvBuffer.data()),
-                  "JT*b SpMV");
-    endEventSpan(stageSpan);
+    if (hasHessian) {
+      normalEquations.values().zero(stream);
+      if (jacobianRows > 0 && !jtjToTotalMap.empty()) {
+        const int jtjNnz = static_cast<int>(jtjToTotalMap.size());
+        scatterAddKernel<<<kernelGridSize(jtjNnz), kKernelBlockSize, 0,
+                           stream>>>(jtjValues.data(), jtjToTotalMap.data(),
+                                     jtjNnz, normalEquations.values().data());
+        checkRuntimeStatus(cudaGetLastError(), "JTJ scatter-add launch");
+      }
+      if (hessianNonzeros > 0) {
+        scatterAddKernel<<<kernelGridSize(hessianNonzeros), kKernelBlockSize, 0,
+                           stream>>>(hessValues.data(), hessToTotalMap.data(),
+                                     hessianNonzeros,
+                                     normalEquations.values().data());
+        checkRuntimeStatus(cudaGetLastError(), "H_hess scatter-add launch");
+      }
+      vectorAddKernel<<<kernelGridSize(jacobianColumns), kKernelBlockSize, 0,
+                        stream>>>(hessLinear.data(), jacobianColumns,
+                                  normalEquations.rhs().data());
+      checkRuntimeStatus(cudaGetLastError(), "H_hess rhs add launch");
+    }
 
     if (backend == DeviceNormalSolverBackend::Cudss) {
       stageSpan = beginEventSpan(&profile->diagonalExtraction);
@@ -1304,15 +1665,25 @@ void DeviceSparseJacobianNormalEquations::Impl::form(
     }
 
     stageSpan = beginEventSpan(&profile->oldModelError);
-    oldErrorTermsKernel<<<kernelGridSize(jacobianRows), kKernelBlockSize, 0,
-                          stream>>>(b.data(), jacobianRows,
-                                    squaredTerms.data());
-    checkRuntimeStatus(cudaGetLastError(), "old model-error terms launch");
-    size_t reductionBytes = cubReductionBuffer.size();
-    checkRuntimeStatus(cub::DeviceReduce::Sum(cubReductionBuffer.data(), reductionBytes,
-                                     squaredTerms.data(), oldError.data(),
-                                     jacobianRows, stream),
-              "old model-error reduction");
+    if (jacobianRows > 0) {
+      oldErrorTermsKernel<<<kernelGridSize(jacobianRows), kKernelBlockSize, 0,
+                            stream>>>(b.data(), jacobianRows,
+                                      squaredTerms.data());
+      checkRuntimeStatus(cudaGetLastError(), "old model-error terms launch");
+      size_t reductionBytes = cubReductionBuffer.size();
+      checkRuntimeStatus(
+          cub::DeviceReduce::Sum(cubReductionBuffer.data(), reductionBytes,
+                                 squaredTerms.data(), oldError.data(),
+                                 jacobianRows, stream),
+          "old model-error reduction");
+    } else {
+      oldError.zero(stream);
+    }
+    if (hasHessian) {
+      addScalarKernel<<<1, 1, 0, stream>>>(0.5 * hostHessianConstant,
+                                           oldError.data());
+      checkRuntimeStatus(cudaGetLastError(), "H_hess old model-error add");
+    }
     endEventSpan(stageSpan);
     formed = true;
   } catch (...) {
@@ -1387,24 +1758,49 @@ void DeviceSparseJacobianNormalEquations::Impl::evaluateSolvedDelta(
   validateStream(suppliedStream);
   validatePointers();
   const size_t newErrorSpan = beginEventSpan(&profile->newModelError);
-  checkCusparse(cusparseSpMV(handle, kNoTranspose, &kAlpha, jDescriptor,
-                             deltaDescriptor, &kBeta, jDeltaDescriptor,
-                             CUDA_R_64F, kSpMvAlgorithm, spmvBuffer.data()),
-                "J*delta SpMV");
-  // A direct batch stores [delta, old error, new error] for each active graph.
-  // Cover all delta entries even when the Jacobian has fewer rows than columns.
-  const int work =
-      packed ? std::max(jacobianRows, jacobianColumns) : jacobianRows;
-  newErrorTermsKernel<<<kernelGridSize(work), kKernelBlockSize, 0, stream>>>(
-      jDelta.data(), b.data(), jacobianRows, squaredTerms.data(), delta.data(),
-      jacobianColumns, savedOldError, packed);
-  checkRuntimeStatus(cudaGetLastError(), "new model-error terms launch");
-  size_t reductionBytes = cubReductionBuffer.size();
   double* trialError = packed ? packed + jacobianColumns + 1 : newError.data();
-  checkRuntimeStatus(cub::DeviceReduce::Sum(cubReductionBuffer.data(),
-                                            reductionBytes, squaredTerms.data(),
-                                            trialError, jacobianRows, stream),
-                     "new model-error reduction");
+  if (jacobianRows > 0) {
+    checkCusparse(cusparseSpMV(handle, kNoTranspose, &kAlpha, jDescriptor,
+                               deltaDescriptor, &kBeta, jDeltaDescriptor,
+                               CUDA_R_64F, kSpMvAlgorithm, spmvBuffer.data()),
+                  "J*delta SpMV");
+    const int work =
+        packed ? std::max(jacobianRows, jacobianColumns) : jacobianRows;
+    newErrorTermsKernel<<<kernelGridSize(work), kKernelBlockSize, 0, stream>>>(
+        jDelta.data(), b.data(), jacobianRows, squaredTerms.data(),
+        delta.data(), jacobianColumns, savedOldError, packed);
+    checkRuntimeStatus(cudaGetLastError(), "new model-error terms launch");
+    size_t reductionBytes = cubReductionBuffer.size();
+    checkRuntimeStatus(
+        cub::DeviceReduce::Sum(cubReductionBuffer.data(), reductionBytes,
+                               squaredTerms.data(), trialError, jacobianRows,
+                               stream),
+        "new model-error reduction");
+  } else {
+    newError.zero(stream);
+  }
+  if (hasHessian) {
+    checkCusparse(cusparseSpMV(handle, kNoTranspose, &kAlpha, hessDescriptor,
+                               deltaDescriptor, &kBeta, hessDeltaDescriptor,
+                               CUDA_R_64F, kSpMvAlgorithm,
+                               hessSpmvBuffer.data()),
+                  "H_hess*delta SpMV");
+    hessianModelErrorTermsKernel<<<kernelGridSize(jacobianColumns),
+                                   kKernelBlockSize, 0, stream>>>(
+        delta.data(), hessDelta.data(), hessLinear.data(), jacobianColumns,
+        hessModelTerms.data());
+    checkRuntimeStatus(cudaGetLastError(),
+                       "H_hess model-error terms launch");
+    size_t hessRedBytes = hessReductionBuffer.size();
+    checkRuntimeStatus(
+        cub::DeviceReduce::Sum(hessReductionBuffer.data(), hessRedBytes,
+                               hessModelTerms.data(), hessModelError.data(),
+                               jacobianColumns, stream),
+        "H_hess model-error reduction");
+    addHessianModelErrorKernel<<<1, 1, 0, stream>>>(
+        hessModelError.data(), 0.5 * hostHessianConstant, trialError);
+    checkRuntimeStatus(cudaGetLastError(), "H_hess new model-error add");
+  }
   endEventSpan(newErrorSpan);
   attemptReady = !packed;
 }

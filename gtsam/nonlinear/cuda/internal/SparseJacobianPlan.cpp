@@ -18,6 +18,8 @@
  */
 
 #include <gtsam/base/types.h>
+#include <gtsam/linear/HessianFactor.h>
+#include <gtsam/linear/JacobianFactor.h>
 #include <gtsam/linear/cuda/internal/BlockOrdering.h>
 #include <gtsam/nonlinear/cuda/internal/SparseJacobianPlan.h>
 #include <gtsam/nonlinear/internal/BatchGraphTopology.h>
@@ -131,6 +133,7 @@ uint64_t computeStoredFingerprint(
   for (size_t index = 0; index < factors.size(); ++index) {
     const SparseJacobianFactorWritePlan& factor = factors[index];
     hash.appendBool(factorIsNull.at(index));
+    hash.appendBool(factor.isHessian);
     hash.appendInt(factor.rowCount);
     hash.appendSize(factor.blocks.size());
     for (const SparseJacobianBlockWritePlan& block : factor.blocks) {
@@ -171,6 +174,19 @@ bool sameKeyInfo(const KeyInfo& expected, const KeyInfo& actual) {
 SparseJacobianPlan::SparseJacobianPlan(
     const NonlinearFactorGraph& graph, const KeyInfo& columns)
     : columns_(cudaBlockOffsets(columns).back()), columnInfo_(columns) {
+  initialize(graph, columns, nullptr);
+}
+
+SparseJacobianPlan::SparseJacobianPlan(
+    const NonlinearFactorGraph& graph, const KeyInfo& columns,
+    const Values& initialValues)
+    : columns_(cudaBlockOffsets(columns).back()), columnInfo_(columns) {
+  initialize(graph, columns, &initialValues);
+}
+
+void SparseJacobianPlan::initialize(const NonlinearFactorGraph& graph,
+                                    const KeyInfo& columns,
+                                    const Values* initialValues) {
   const size_t factorCount = graph.size();
   factors_.resize(factorCount);
   factorIsNull_.resize(factorCount);
@@ -187,10 +203,41 @@ SparseJacobianPlan::SparseJacobianPlan(
     if (isNull) return;
 
     SparseJacobianFactorWritePlan& factorPlan = factors_[index];
-    factorPlan.rowCount = checkedSizeToInt(
-        gtsam::internal::batchResidualDimension(*factor, index),
-        "factor row count");
     factorPlan.sendable = factor->sendable();
+    if (initialValues) {
+      const auto g = factor->linearize(*initialValues);
+      if (g) {
+        if (const auto* hf = dynamic_cast<const HessianFactor*>(g.get())) {
+          (void)hf;
+          factorPlan.isHessian = true;
+          factorPlan.rowCount = 0;
+        } else if (const auto* jf =
+                       dynamic_cast<const JacobianFactor*>(g.get())) {
+          factorPlan.isHessian = false;
+          factorPlan.rowCount =
+              checkedSizeToInt(jf->rows(), "factor row count");
+        } else {
+          factorPlan.isHessian = false;
+          factorPlan.rowCount = checkedSizeToInt(
+              gtsam::internal::batchResidualDimension(*factor, index),
+              "factor row count");
+        }
+      } else {
+        factorPlan.isHessian = false;
+        try {
+          factorPlan.rowCount = checkedSizeToInt(
+              gtsam::internal::batchResidualDimension(*factor, index),
+              "factor row count");
+        } catch (const std::invalid_argument&) {
+          factorPlan.rowCount = 0;
+        }
+      }
+    } else {
+      factorPlan.isHessian = false;
+      factorPlan.rowCount = checkedSizeToInt(
+          gtsam::internal::batchResidualDimension(*factor, index),
+          "factor row count");
+    }
 
     const KeyVector& keys = factor->keys();
     factorPlan.blocks.reserve(keys.size());
@@ -243,9 +290,20 @@ SparseJacobianPlan::SparseJacobianPlan(
                     [&](const tbb::blocked_range<size_t>& range) {
                       for (size_t index = range.begin(); index != range.end();
                            ++index) {
+                        if (initialValues && graph[index] &&
+                            !graph[index]->sendable()) {
+                          continue;
+                        }
                         buildFactorPlan(index);
                       }
                     });
+  if (initialValues) {
+    for (size_t index = 0; index < factorCount; ++index) {
+      if (graph[index] && !graph[index]->sendable()) {
+        buildFactorPlan(index);
+      }
+    }
+  }
 #else
   for (size_t index = 0; index < factorCount; ++index) {
     buildFactorPlan(index);
@@ -259,6 +317,11 @@ SparseJacobianPlan::SparseJacobianPlan(
     SparseJacobianFactorWritePlan& factorPlan = factors_[index];
     factorPlan.rowBegin = rows_;
     if (factorIsNull_[index]) continue;
+    if (factorPlan.isHessian) {
+      hasHessianFactors_ = true;
+      factorPlan.nonzerosPerRow = 0;
+      continue;
+    }
     const int factorNonzeros = checkedMultiply(
         factorPlan.rowCount, factorPlan.nonzerosPerRow, "factor nonzero count");
     totalNonzeros =
@@ -321,13 +384,81 @@ SparseJacobianPlan::SparseJacobianPlan(
   }
 #endif
 
+  // Build symmetric CSR pattern for HessianFactors (if any).
+  if (hasHessianFactors_) {
+    std::vector<std::vector<int>> rowCols(static_cast<size_t>(columns_));
+    for (size_t index = 0; index < factorCount; ++index) {
+      if (factorIsNull_[index] || !factors_[index].isHessian) continue;
+      const auto& blocks = factors_[index].blocks;
+      for (const auto& bA : blocks) {
+        for (const auto& bB : blocks) {
+          for (int r = 0; r < bA.width; ++r) {
+            auto& cols =
+                rowCols[static_cast<size_t>(bA.globalColumnBegin + r)];
+            for (int c = 0; c < bB.width; ++c) {
+              cols.push_back(bB.globalColumnBegin + c);
+            }
+          }
+        }
+      }
+    }
+    hessianRowPointers_.assign(static_cast<size_t>(columns_) + 1, 0);
+    int hessNnz = 0;
+    for (int row = 0; row < columns_; ++row) {
+      auto& cols = rowCols[static_cast<size_t>(row)];
+      std::sort(cols.begin(), cols.end());
+      cols.erase(std::unique(cols.begin(), cols.end()), cols.end());
+      hessNnz = checkedAdd(
+          hessNnz, checkedSizeToInt(cols.size(), "Hessian row nonzeros"),
+          "Hessian total nonzeros");
+      hessianRowPointers_[static_cast<size_t>(row) + 1] = hessNnz;
+    }
+    hessianColumnIndices_.resize(static_cast<size_t>(hessNnz));
+    for (int row = 0; row < columns_; ++row) {
+      const auto& cols = rowCols[static_cast<size_t>(row)];
+      std::copy(cols.begin(), cols.end(),
+                hessianColumnIndices_.begin() +
+                    hessianRowPointers_[static_cast<size_t>(row)]);
+    }
+    // Precompute CSR write offsets for every (blockA, blockB) pair.
+    for (size_t index = 0; index < factorCount; ++index) {
+      if (factorIsNull_[index] || !factors_[index].isHessian) continue;
+      auto& factorPlan = factors_[index];
+      const size_t nBlocks = factorPlan.blocks.size();
+      factorPlan.hessianBlockPairs.reserve(nBlocks * nBlocks);
+      for (size_t a = 0; a < nBlocks; ++a) {
+        const auto& bA = factorPlan.blocks[a];
+        for (size_t b = 0; b < nBlocks; ++b) {
+          const auto& bB = factorPlan.blocks[b];
+          SparseHessianBlockPairPlan pairPlan;
+          pairPlan.blockA = a;
+          pairPlan.blockB = b;
+          pairPlan.rowStartOffsets.resize(static_cast<size_t>(bA.width));
+          for (int r = 0; r < bA.width; ++r) {
+            const int globalRow = bA.globalColumnBegin + r;
+            const int begin =
+                hessianRowPointers_[static_cast<size_t>(globalRow)];
+            const int end =
+                hessianRowPointers_[static_cast<size_t>(globalRow) + 1];
+            auto it = std::lower_bound(hessianColumnIndices_.begin() + begin,
+                                       hessianColumnIndices_.begin() + end,
+                                       bB.globalColumnBegin);
+            pairPlan.rowStartOffsets[static_cast<size_t>(r)] =
+                static_cast<int>(it - hessianColumnIndices_.begin());
+          }
+          factorPlan.hessianBlockPairs.push_back(std::move(pairPlan));
+        }
+      }
+    }
+  }
+
   // Coverage check (serial; a handful of milliseconds even on the largest
-  // graphs). Zero-row factors intentionally provide no coverage.
+  // graphs). Zero-row non-Hessian factors intentionally provide no coverage.
   std::vector<uint8_t> coveredColumns(static_cast<size_t>(columns_), 0);
   for (size_t index = 0; index < factorCount; ++index) {
     if (factorIsNull_[index]) continue;
     const SparseJacobianFactorWritePlan& factorPlan = factors_[index];
-    if (factorPlan.rowCount <= 0) continue;
+    if (!factorPlan.isHessian && factorPlan.rowCount <= 0) continue;
     for (const SparseJacobianBlockWritePlan& block : factorPlan.blocks) {
       for (int localColumn = 0; localColumn < block.width; ++localColumn) {
         coveredColumns.at(
@@ -369,6 +500,22 @@ const std::vector<int>& SparseJacobianPlan::columnIndices() const {
   return columnIndices_;
 }
 
+bool SparseJacobianPlan::hasHessianFactors() const {
+  return hasHessianFactors_;
+}
+
+int SparseJacobianPlan::hessianNonzeros() const {
+  return hessianRowPointers_.back();
+}
+
+const std::vector<int>& SparseJacobianPlan::hessianRowPointers() const {
+  return hessianRowPointers_;
+}
+
+const std::vector<int>& SparseJacobianPlan::hessianColumnIndices() const {
+  return hessianColumnIndices_;
+}
+
 const SparseJacobianFactorWritePlan& SparseJacobianPlan::factor(
     size_t index) const {
   return factors_.at(index);
@@ -388,6 +535,28 @@ void SparseJacobianPlan::validateFactorLayout(
   gtsam::internal::validateBatchFactorCount(factors_.size(), graph.size());
   for (size_t i = 0; i < graph.size(); ++i) {
     const auto& plan = factors_[i];
+    if (plan.isHessian) {
+      const NonlinearFactor* actual = graph[i].get();
+      if (!actual) {
+        throw std::invalid_argument("factor[" + std::to_string(i) +
+                                    "]: expected Hessian factor, got null");
+      }
+      if (actual->keys().size() != plan.blocks.size()) {
+        throw std::invalid_argument("factor[" + std::to_string(i) +
+                                    "]: Hessian factor key count mismatch");
+      }
+      for (size_t k = 0; k < plan.blocks.size(); ++k) {
+        if (actual->keys()[k] != plan.blocks[k].key) {
+          throw std::invalid_argument("factor[" + std::to_string(i) +
+                                      "]: Hessian factor key mismatch");
+        }
+      }
+      if (actual->sendable() != plan.sendable) {
+        throw std::invalid_argument("factor[" + std::to_string(i) +
+                                    "]: Hessian factor sendability mismatch");
+      }
+      continue;
+    }
     gtsam::internal::validateBatchFactor(
         i, graph[i].get(),
         {!factorIsNull_[i], plan.blocks.size(),
