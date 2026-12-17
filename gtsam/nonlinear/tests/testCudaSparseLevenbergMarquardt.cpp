@@ -2043,6 +2043,55 @@ TEST(SparseLevenbergMarquardt, SolveAdjointPcgMatchesReference) {
   EXPECT(assert_equal(buildVectorValues(expected, keyInfo), v, 1e-6));
 }
 
+TEST(BatchedLM, SolveAdjointBatchCudssAndDenseCholeskyMatchReference) {
+  if (!CanRunSparseLevenbergMarquardt()) return;
+  const size_t count = 6;
+  std::vector<NonlinearFactorGraph> graphs(count);
+  std::vector<Values> initials(count);
+  std::vector<VectorValues> rhsList(count);
+
+  for (size_t i = 0; i < count; ++i) {
+    const double s = 1.0 + 0.2 * static_cast<double>(i);
+    graphs[i].addPrior(0, Point2(s, -0.5 * s),
+                       noiseModel::Isotropic::Sigma(2, 0.2));
+    graphs[i].emplace_shared<BetweenFactor<Point2>>(
+        0, 1, Point2(1.0, 0.3 * s), noiseModel::Isotropic::Sigma(2, 0.3));
+    graphs[i].addPrior(1, Point2(s + 1.1, 0.2 * s),
+                       noiseModel::Isotropic::Sigma(2, 0.5));
+    initials[i].insert(0, Point2(0.0, 0.0));
+    initials[i].insert(1, Point2(1.0, 0.0));
+    VectorValues rhs;
+    rhs.insert(0, Vector2(0.5 * s, -1.0));
+    rhs.insert(1, Vector2(-0.3, 0.8 * s));
+    rhsList[i] = rhs;
+  }
+
+  for (const auto backend :
+       {LinearSolverType::Cudss, LinearSolverType::DenseCholesky}) {
+    if (!CanRunBatchBackend(backend)) continue;
+    SparseLevenbergMarquardtParams params;
+    params.linear.backend = backend;
+    params.fallbackOnUnsupported = false;
+    const auto batch = optimizeBatch(graphs, initials, params);
+    const auto adjoints =
+        solveAdjointBatch(graphs, batch.values, rhsList, params, 0.0);
+    EXPECT_LONGS_EQUAL(count, adjoints.size());
+    for (size_t i = 0; i < count; ++i) {
+      const auto gfg = graphs[i].linearize(batch.values[i]);
+      const KeyInfo keyInfo(batch.values[i].dims());
+      const auto [H, _] = gfg->hessian(keyInfo.ordering());
+      Vector rhsFlat(H.rows());
+      for (const auto& [k, entry] : keyInfo) {
+        rhsFlat.segment(static_cast<Eigen::Index>(entry.start),
+                        static_cast<Eigen::Index>(entry.dim)) = rhsList[i].at(k);
+      }
+      const Vector expected = H.ldlt().solve(rhsFlat);
+      EXPECT(assert_equal(buildVectorValues(expected, keyInfo), adjoints[i],
+                          1e-8));
+    }
+  }
+}
+
 }  // namespace sparse_lm_fixture
 /* ************************************************************************* */
 

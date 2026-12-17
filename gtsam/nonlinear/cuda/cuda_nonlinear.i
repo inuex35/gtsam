@@ -120,6 +120,14 @@ gtsam::cuda::BatchedLevenbergMarquardtResult optimizeBatch(
     const gtsam::cuda::SparseLevenbergMarquardtParams& params =
         gtsam::cuda::SparseLevenbergMarquardtParams());
 
+std::vector<gtsam::VectorValues> solveAdjointBatch(
+    const std::vector<gtsam::NonlinearFactorGraph>& graphs,
+    const std::vector<gtsam::Values>& solutions,
+    const std::vector<gtsam::VectorValues>& rhsList,
+    const gtsam::cuda::SparseLevenbergMarquardtParams& params =
+        gtsam::cuda::SparseLevenbergMarquardtParams(),
+    double damping = 0.0);
+
 }  // namespace cuda
 
 #include <gtsam/nonlinear/GncParams.h>

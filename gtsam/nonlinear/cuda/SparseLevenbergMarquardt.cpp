@@ -1079,4 +1079,165 @@ BatchedLevenbergMarquardtResult optimizeBatch(
   return result;
 }
 
+std::vector<VectorValues> solveAdjointBatch(
+    const std::vector<NonlinearFactorGraph>& graphs,
+    const std::vector<Values>& solutions,
+    const std::vector<VectorValues>& rhsList,
+    const SparseLevenbergMarquardtParams& params, double damping) {
+  if (graphs.size() != solutions.size() || graphs.size() != rhsList.size()) {
+    throw std::invalid_argument(
+        "solveAdjointBatch needs matching counts of graphs, solutions, and "
+        "rhsList");
+  }
+  if (!std::isfinite(damping) || damping < 0.0) {
+    throw std::invalid_argument(
+        "solveAdjointBatch: damping must be finite and non-negative");
+  }
+  const size_t count = graphs.size();
+  std::vector<VectorValues> results(count);
+  if (count == 0) return results;
+
+  using Item = SparseLevenbergMarquardtOptimizer::Impl;
+  std::shared_ptr<const KeyInfo> columns;
+  std::shared_ptr<const SparseJacobianPlan> plan;
+  for (size_t i = 0; i < count; ++i) {
+    try {
+      if (i == 0) {
+        columns = std::make_shared<KeyInfo>(solutions[i].dims());
+        plan = std::make_shared<SparseJacobianPlan>(graphs[i], *columns);
+      } else {
+        plan->validateLayout(graphs[i], solutions[i]);
+      }
+    } catch (const std::invalid_argument& error) {
+      throw std::invalid_argument("batch[" + std::to_string(i) +
+                                  "]: " + error.what());
+    }
+  }
+
+  const size_t totalCols = static_cast<size_t>(plan->columns());
+  // Pack and validate all RHS vectors up front.
+  std::vector<std::vector<double>> packedRhs(
+      count, std::vector<double>(totalCols, 0.0));
+  for (size_t i = 0; i < count; ++i) {
+    const VectorValues& rhs = rhsList[i];
+    for (const auto& [key, entry] : *columns) {
+      if (!rhs.exists(key)) continue;
+      const Vector& block = rhs.at(key);
+      if (static_cast<size_t>(block.size()) != entry.dim) {
+        throw std::invalid_argument(
+            "solveAdjointBatch: batch[" + std::to_string(i) +
+            "] rhs block dimension mismatch");
+      }
+      if (!block.allFinite()) {
+        throw std::invalid_argument(
+            "solveAdjointBatch: batch[" + std::to_string(i) +
+            "] non-finite rhs");
+      }
+      for (size_t j = 0; j < entry.dim; ++j) {
+        packedRhs[i][entry.start + j] = block[static_cast<Eigen::Index>(j)];
+      }
+    }
+  }
+
+  std::vector<std::unique_ptr<Item>> items;
+  items.reserve(count);
+  Item::Batch batch;
+  for (size_t i = 0; i < count; ++i) {
+    auto& item = items.emplace_back(
+        std::make_unique<Item>(graphs[i], solutions[i], params));
+    item->batchIndex = i;
+    item->plan = plan;
+    item->keyInfo = columns;
+    batch.members.push_back(item.get());
+  }
+
+  const auto backend = params.linear.backend;
+  const auto availability = Item::deviceAvailability(backend, true);
+  if (!availability.detail.empty()) {
+    if (!params.fallbackOnUnsupported) {
+      throw std::runtime_error(
+          "CUDA solveAdjointBatch unavailable: " + availability.detail);
+    }
+    for (size_t i = 0; i < count; ++i) {
+      results[i] = items[i]->solveAdjointCpu(rhsList[i], damping);
+    }
+    return results;
+  }
+
+  BatchedLevenbergMarquardtResult dummyDiag;
+  const auto options = items.front()->deviceOptions();
+  batch.initializeWorkspace(options, dummyDiag);
+  const bool pcg = backend == LinearSolverType::Pcg;
+
+  for (size_t begin = 0; begin < count; begin += batch.lanes.size()) {
+    const size_t end = std::min(count, begin + batch.lanes.size());
+    const size_t chunk = end - begin;
+    std::vector<Item*> active;
+    active.reserve(chunk);
+    std::vector<DirectLmLinearization> fresh;
+    fresh.reserve(chunk);
+
+    for (size_t i = begin; i < end; ++i) {
+      auto& lane = batch.lanes[i - begin];
+      auto& item = *items[i];
+      item.context = lane.context;
+      item.host = lane.host;
+      item.device = lane.device;
+      item.linearSession = lane.pcgSession;
+      item.directSlot = pcg ? nullptr : &lane.numerics;
+      item.optimizationResult.appliedScalarPermutation =
+          options.scalarPermutation;
+      if (pcg && begin) item.linearSession->startIndependentPcgSystem();
+      item.linearize(options.groupAssembly ? &fresh : nullptr);
+      active.push_back(&item);
+    }
+
+    if (!pcg) {
+      const cudaStream_t stream = active.front()->context->stream();
+      std::vector<std::vector<double>> hostSolutions(chunk);
+      runDeviceStage("batched CUDA adjoint solve", [&] {
+        active.front()->device->assembleBatch(fresh, params.dampingParams);
+        for (size_t j = 0; j < chunk; ++j) {
+          Item* item = active[j];
+          item->device->dampSlot(*item->directSlot, damping);
+          item->directSlot->system.rhs().upload(packedRhs[begin + j], stream);
+        }
+        batch.solveDirect(active);
+        for (size_t j = 0; j < chunk; ++j) {
+          active[j]->directSlot->delta.download(&hostSolutions[j], stream);
+        }
+        GTSAM_CUDA_CHECK(cudaStreamSynchronize(stream));
+      });
+      for (size_t j = 0; j < chunk; ++j) {
+        const Eigen::Map<const Vector> flat(
+            hostSolutions[j].data(),
+            static_cast<Eigen::Index>(hostSolutions[j].size()));
+        results[begin + j] = buildVectorValues(flat, *columns);
+      }
+    } else {
+      for (size_t j = 0; j < chunk; ++j) {
+        Item* item = active[j];
+        const cudaStream_t stream = item->context->stream();
+        std::vector<double> hostSol;
+        runDeviceStage("batched CUDA PCG adjoint solve", [&] {
+          item->device->prepareOperatorSystem(damping, stream);
+          item->adjointRhs.upload(packedRhs[begin + j], stream);
+          item->linearSession->invalidateWarmStart();
+          item->linearSession->solve(
+              item->device->linearOperator(), item->device->preconditioner(),
+              item->adjointRhs.data(), &item->device->deviceDelta(), stream);
+          item->device->deviceDelta().download(&hostSol, stream);
+          GTSAM_CUDA_CHECK(cudaStreamSynchronize(stream));
+        });
+        const Eigen::Map<const Vector> flat(
+            hostSol.data(), static_cast<Eigen::Index>(hostSol.size()));
+        results[begin + j] = buildVectorValues(flat, *columns);
+      }
+    }
+
+    for (size_t i = begin; i < end; ++i) items[i]->clearDeviceState();
+  }
+  return results;
+}
+
 }  // namespace gtsam::cuda

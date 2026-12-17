@@ -75,6 +75,22 @@ optimizeBatch(const std::vector<NonlinearFactorGraph>& graphs,
               const SparseLevenbergMarquardtParams& params = {});
 
 /**
+ * Solve adjoint linear systems (H_i + damping * D_i) v_i = rhs_i in parallel
+ * on the calling thread's current CUDA device for independent graphs sharing
+ * one topology (matching optimizeBatch's contract).
+ *
+ * Supports Cudss (uniform batch), DenseCholesky (batched cuSOLVER), and Pcg
+ * backends, with CPU sparse fallback when CUDA is unavailable and
+ * params.fallbackOnUnsupported is true.
+ */
+GTSAM_EXPORT std::vector<VectorValues>
+solveAdjointBatch(const std::vector<NonlinearFactorGraph>& graphs,
+                  const std::vector<Values>& solutions,
+                  const std::vector<VectorValues>& rhsList,
+                  const SparseLevenbergMarquardtParams& params = {},
+                  double damping = 0.0);
+
+/**
  * Batch Levenberg-Marquardt optimizer with a persistent CUDA sparse system.
  *
  * The graph topology is fixed at construction. `optimize()` may be called once
@@ -126,6 +142,10 @@ class GTSAM_EXPORT SparseLevenbergMarquardtOptimizer {
   friend BatchedLevenbergMarquardtResult optimizeBatch(
       const std::vector<NonlinearFactorGraph>&, const std::vector<Values>&,
       const SparseLevenbergMarquardtParams&);
+  friend std::vector<VectorValues> solveAdjointBatch(
+      const std::vector<NonlinearFactorGraph>&, const std::vector<Values>&,
+      const std::vector<VectorValues>&, const SparseLevenbergMarquardtParams&,
+      double);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };
