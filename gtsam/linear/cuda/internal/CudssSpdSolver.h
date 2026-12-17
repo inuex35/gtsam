@@ -73,6 +73,16 @@ class CudssSpdSolver {
              DeviceArray<double>* solution, cudaStream_t stream = nullptr);
 
   /**
+   * Solve with an updated RHS reusing the most recent numerical factorization.
+   *
+   * @param system Analyzed CSR and RHS allocations (only RHS values updated).
+   * @param[out] solution Same device allocation bound by analyze().
+   * @param stream Stream on which inputs are ready and the solution is queued.
+   */
+  void solveOnly(const DeviceSparseSpdSystem& system,
+                 DeviceArray<double>* solution, cudaStream_t stream = nullptr);
+
+  /**
    * Factor and solve independent systems using one uniform cuDSS batch.
    * @param systems Nonempty list of device systems with identical CSR row
    *   offsets, column indices and scalar ordering. Each supplies one RHS.

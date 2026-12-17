@@ -22,6 +22,7 @@
 #include <gtsam/dllexport.h>
 #include <gtsam/nonlinear/LevenbergMarquardtParams.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/linear/VectorValues.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/linear/cuda/LinearSolver.h>
 
@@ -74,6 +75,22 @@ optimizeBatch(const std::vector<NonlinearFactorGraph>& graphs,
               const SparseLevenbergMarquardtParams& params = {});
 
 /**
+ * Solve adjoint linear systems (H_i + damping * D_i) v_i = rhs_i in parallel
+ * on the calling thread's current CUDA device for independent graphs sharing
+ * one topology (matching optimizeBatch's contract).
+ *
+ * Supports Cudss (uniform batch), DenseCholesky (batched cuSOLVER), and Pcg
+ * backends, with CPU sparse fallback when CUDA is unavailable and
+ * params.fallbackOnUnsupported is true.
+ */
+GTSAM_EXPORT std::vector<VectorValues>
+solveAdjointBatch(const std::vector<NonlinearFactorGraph>& graphs,
+                  const std::vector<Values>& solutions,
+                  const std::vector<VectorValues>& rhsList,
+                  const SparseLevenbergMarquardtParams& params = {},
+                  double damping = 0.0);
+
+/**
  * Batch Levenberg-Marquardt optimizer with a persistent CUDA sparse system.
  *
  * The graph topology is fixed at construction. `optimize()` may be called once
@@ -98,6 +115,20 @@ class GTSAM_EXPORT SparseLevenbergMarquardtOptimizer {
 
   /// Run batch optimization and return the retained final values.
   const Values& optimize();
+  /**
+   * Solve the adjoint linear system (H + damping * D) v = rhs at the
+   * converged values, for implicit differentiation (E2E learning backward).
+   *
+   * On the CUDA cuDSS path, the normal matrix H = J^T J is formed and factored
+   * on the GPU once; repeated calls with the same damping reuse the numerical
+   * Cholesky factor and execute only the triangular solve phase on the GPU.
+   *
+   * @param rhs Tangent-space gradient vector keyed by variable keys. Missing
+   *   keys are treated as zero.
+   * @param damping Non-negative diagonal damping (default 0.0 for exact H).
+   * @return Adjoint solution v in tangent space.
+   */
+  VectorValues solveAdjoint(const VectorValues& rhs, double damping = 0.0);
   /// Return the current values.
   const Values& values() const;
   /// Return the nonlinear error at the current values.
@@ -111,6 +142,10 @@ class GTSAM_EXPORT SparseLevenbergMarquardtOptimizer {
   friend BatchedLevenbergMarquardtResult optimizeBatch(
       const std::vector<NonlinearFactorGraph>&, const std::vector<Values>&,
       const SparseLevenbergMarquardtParams&);
+  friend std::vector<VectorValues> solveAdjointBatch(
+      const std::vector<NonlinearFactorGraph>&, const std::vector<Values>&,
+      const std::vector<VectorValues>&, const SparseLevenbergMarquardtParams&,
+      double);
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

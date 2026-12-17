@@ -295,6 +295,7 @@ struct CudssSpdSolver::Impl {
   const double* rhs = nullptr;
   double* solution = nullptr;
   bool analyzed = false;
+  bool factored = false;
   // cuDSS 0.8 can solve excluded lanes even with an integer-array mask.
   static constexpr bool supportsBatchMask = CUDSS_VERSION_MAJOR >= 1;
   size_t batchSize = 1;
@@ -400,6 +401,7 @@ struct CudssSpdSolver::Impl {
     rhs = system.rhs().data();
     solution = solutionArray->data();
     analyzed = true;
+    factored = false;
   }
 
   void solve(const DeviceSparseSpdSystem& system,
@@ -423,6 +425,36 @@ struct CudssSpdSolver::Impl {
     }
 
     factorAndSolve(stream);
+  }
+
+  void solveOnly(const DeviceSparseSpdSystem& system,
+                 DeviceArray<double>* solutionArray, cudaStream_t stream) {
+    validateSystemForSolve(system, solutionArray);
+    if (!analyzed || !factored || !batchValues.empty()) {
+      throw std::logic_error(
+          "CudssSpdSolver::solveOnly called before a successful factorization");
+    }
+    validateShape(system, rows, nonzeros);
+    if (system.rowPointers().data() != rowPointers ||
+        system.colIndices().data() != colIndices ||
+        system.values().data() != values || system.rhs().data() != rhs) {
+      throw std::invalid_argument(
+          "CudssSpdSolver::solveOnly requires the analyzed CSR storage");
+    }
+
+    solutionArray->resize(static_cast<size_t>(rows));
+    if (solutionArray->data() != solution) {
+      throw std::invalid_argument(
+          "CudssSpdSolver::solveOnly requires the analyzed solution storage");
+    }
+
+    GTSAM_CUDSS_CHECK(cudssSetStream(handle.value, stream));
+    auto solveSpan = std::make_unique<EventSpan>();
+    solveSpan->recordBegin(stream);
+    execute(CUDSS_PHASE_SOLVE);
+    solveSpan->recordEnd(stream);
+    pendingSolveSpans.push_back(std::move(solveSpan));
+    ++stats.solveCount;
   }
 
   // The batch owns the pattern so later groups can use different allocations.
@@ -497,11 +529,13 @@ struct CudssSpdSolver::Impl {
           "cuDSS CUDSS_DATA_INFO returned an unexpected byte count");
     }
     if (info != 0) {
+      factored = false;
       std::ostringstream os;
       os << "cuDSS factorization CUDSS_DATA_INFO=" << info
          << " (reordered 1-based first non-positive minor)";
       throw std::runtime_error(os.str());
     }
+    factored = true;
     // DATA_INFO is the mandatory numerical-completion boundary. Measure the
     // completed GPU factorization rather than only cudssExecute enqueue time.
     stats.factorizationSeconds += factorizationSpan.completedSeconds();
@@ -565,6 +599,19 @@ void CudssSpdSolver::solve(const DeviceSparseSpdSystem& system,
   throw std::runtime_error("CudssSpdSolver::solve requires cuDSS");
 #else
   impl_->solve(system, solution, stream);
+#endif
+}
+
+void CudssSpdSolver::solveOnly(const DeviceSparseSpdSystem& system,
+                               DeviceArray<double>* solution,
+                               cudaStream_t stream) {
+#if !GTSAM_ENABLE_CUDSS
+  (void)system;
+  (void)solution;
+  (void)stream;
+  throw std::runtime_error("CudssSpdSolver::solveOnly requires cuDSS");
+#else
+  impl_->solveOnly(system, solution, stream);
 #endif
 }
 
