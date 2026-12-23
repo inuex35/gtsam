@@ -2,6 +2,7 @@
 
 This working proposal aims to make GTSAM reliable and predictable in a
 receding-horizon control loop. Use acados as the primary end-to-end reference.
+Use DAQP as the primary reference for dense QPs after condensing.
 Select improvements from measured failures, control quality and latency.
 This proposal has not been adopted as an upstream roadmap.
 
@@ -46,6 +47,38 @@ solver failures, maximum constraint violation, tracking RMSE and control
 effort. Set the deadline and accuracy thresholds before running comparisons.
 Include failed ticks in the results. Keep correctness checks in CI and run
 performance comparisons on documented hardware.
+
+## Dense QP milestone
+
+The local double-integrator prototype met the initial 1 ms median target
+by eliminating the predicted states before solving. At 40 stages this leaves
+40 acceleration variables and 160 one-sided bounds. Keep the stage-wise
+formulation as a correctness reference. Check every predicted state, input
+and the original cost after reconstructing the trajectory.
+
+A follow-up run compared GTSAM Dense Dual and DAQP 0.12.1 using the same
+condensed matrices, trajectory reconstruction and validation. Each result
+covers five 100-tick runs on one CPU core of a Ryzen 5 PRO 4650U. Excluding
+each first tick, median controller latency was 444 µs for GTSAM and 85 µs
+for DAQP with fresh solvers. Passing the previous active-set state to a new
+GTSAM solver took 454 µs. Updating a persistent DAQP workspace took 35 µs
+for the full tick. These preliminary measurements include Python dispatch
+and validation. The fresh-solver gap warrants separate profiling.
+
+Aim for **under 100 µs median full-tick latency** on the same 40-stage
+fixture. Recheck both references in each run. Report p99, maximum and
+target-reversal latency alongside the median. Treat this as a development
+target on comparable hardware, separate from the 100 ms sampling period.
+
+1. Measure QP assembly, solver construction, internal preparation and
+   active-set iterations separately for fresh and repeated solves.
+2. Prototype a persistent dense workspace with fixed Hessian and constraint
+   coefficients. Update the linear cost and bounds, reusing factorizations
+   when valid. Compare against fresh solves after each type of update.
+3. Invalidate cached data when coefficients, dimensions or ordering change.
+   Exercise infeasible updates and recovery before exposing a public API.
+4. Profile remaining Dense Dual costs, including working-set changes at
+   target reversals. Evaluate horizon shifting independently of workspace reuse.
 
 ## Follow-up PRs
 
