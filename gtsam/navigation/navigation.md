@@ -96,23 +96,40 @@ These factors connect a `Pose3` and a navigation-frame velocity, the variables o
 
 #### Calibrating selected sensor parameters in C++
 
-Include `gtsam/navigation/BodyVelocityExpression.h` and
-`gtsam/nonlinear/ExpressionFactor.h` to choose which parameters to estimate.
-For example, share a sensor-to-body rotation `R(0)` across epochs, keep the
-lever arm fixed in body coordinates (m), and use unit scale.
+Use `gtsam/slam/expressions.h` and `gtsam/nonlinear/ExpressionFactor.h`.
+For a vehicle with x forward, constrain lateral and vertical velocity at the
+rear axle. Here `X(k)` is the body pose, `V(k)` the world velocity of its
+origin, and `omega` the bias-corrected body rate (rad/s). Share the
+vehicle-to-body rotation key `R(0)` across epochs.
 
 ```cpp
-const Point3 leverArm(1.5, -0.3, 0.6);
-const auto prediction = bodyVelocity(X(k), V(k), omega, R(0), leverArm);
-graph.addExpressionFactor(noise, measured, prediction);
+const Vector3_ arm(Point3(1.5, -0.3, 0.6));  // Body origin to axle, body axes (m)
+const auto body = unrotate(rotation(Pose3_(X(k))), Vector3_(V(k)));
+const auto vehicle = unrotate(Rot3_(R(0)), body + cross(Vector3_(omega), arm));
+const Vector2 zero = Vector2::Zero();
+graph.addExpressionFactor(noise, zero, segment<1, 2>(vehicle));
 ```
 
-Here `omega` is the bias-corrected body rate (rad/s) and `measured` is the
-sensor-frame velocity (m/s). Initialize `R(0)` as a `Rot3` in `Values`.
-Replace `leverArm` with a `Point3` key to estimate it too, or pass one
-`Pose3` key in place of both mounting arguments. To estimate scale, use
-`Double_(S(0)) * prediction` and initialize `S(0)` as a double.
-Only keys enter the optimization. Fixed parameters require no priors.
+Initialize `R(0)` as a `Rot3`. Use `Vector3_ arm(L(0))` to estimate the arm
+or `Rot3_(mounting.rotation())` to fix the rotation. For a three-axis speed
+measurement with unknown scale, use `Double_(S(0)) * vehicle`.
+
+#### Two poses without an IMU
+
+Place the pose origin at the rear axle and use vehicle axes. A camera with
+extrinsic pose `body_T_camera` observes from `compose(first, body_T_camera)`.
+For a positive interval `dt` in seconds, approximate motion by a constant
+body twist. The Pose3 logarithm orders angular components before translation.
+
+```cpp
+const Pose3_ first(X(k)), second(X(k + 1));
+const auto motion = logmap(first, second);
+const Vector2 zero = Vector2::Zero();
+graph.addExpressionFactor(noise, zero, (1.0 / dt) * segment<4, 2>(motion));
+```
+
+Both examples use two-dimensional velocity noise (m/s). The zero-velocity
+components alone cannot establish monocular scale.
 
 ### Magnetic Field Integration
 

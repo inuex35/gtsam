@@ -20,7 +20,6 @@
 #include <gtsam/geometry/Unit3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/linear/HessianFactor.h>
-#include <gtsam/navigation/BodyVelocityExpression.h>
 #include <gtsam/navigation/BodyVelocityFactor.h>
 #include <gtsam/navigation/NhcFactor.h>
 #include <gtsam/navigation/Scenario.h>
@@ -29,6 +28,7 @@
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/nonlinear/factorTesting.h>
+#include <gtsam/slam/expressions.h>
 
 #include <cmath>
 #include <vector>
@@ -178,6 +178,35 @@ TEST(BodyVelocityFactor, ZeroForwardPrecisionIsNhcFactor) {
                       quadraticForm(*factor.linearize(values())), 1e-6));
   EXPECT_DOUBLES_EQUAL(expectedError, factor.error(values()), 1e-6);
   EXPECT_DOUBLES_EQUAL(expectedError, nhc.error(values()), 1e-6);
+
+  const auto body = unrotate(rotation(Pose3_(X(0))), Vector3_(V(0)));
+  const auto vehicle =
+      unrotate(Rot3_(mounting.rotation()),
+               body + cross(Vector3_(omega), Vector3_(mounting.translation())));
+  const ExpressionFactor<Vector2> expression(nhc.noiseModel(), Vector2::Zero(),
+                                             segment<1, 2>(vehicle));
+  EXPECT(assert_equal(nhc.unwhitenedError(values()),
+                      expression.unwhitenedError(values()), 1e-10));
+  EXPECT_CORRECT_FACTOR_JACOBIANS(expression, values(), 1e-5, 1e-6);
+}
+
+// Recover lateral and vertical speeds during a constant-rate turn.
+TEST(BodyVelocityExpression, TwoPoseConstraint) {
+  const double dt = 0.25;
+  const Pose3 start = bodyPoseOfSensor();
+  Values states;
+  states.insert(X(0), start);
+  const auto motion = logmap(Pose3_(X(0)), Pose3_(X(1)));
+  const ExpressionFactor<Vector2> factor(noiseModel::Unit::Create(2),
+                                         Vector2::Zero(),
+                                         (1.0 / dt) * segment<4, 2>(motion));
+  for (double lateral : {0.0, 0.3}) {
+    const Vector6 twist{0, 0, 0.5, 8, lateral, -2 * lateral};
+    states.insert_or_assign(X(1), start.compose(Pose3::Expmap(dt * twist)));
+    EXPECT(assert_equal(Vector(twist.tail<2>()), factor.unwhitenedError(states),
+                        1e-10));
+    EXPECT_CORRECT_FACTOR_JACOBIANS(factor, states, 1e-5, 1e-6);
+  }
 }
 
 // Velocities along four beams give the same quadratic form as one factor whose
@@ -380,14 +409,15 @@ TEST(BodyVelocityExpression, CalibrationSubsets) {
         if (estimateArm) values.insert(L(0), sensor.translation());
         if (estimateScale) values.insert(S(0), scale);
 
-        const Expression<Rot3> rotation =
-            estimateRotation ? Expression<Rot3>(R(0))
-                             : Expression<Rot3>(sensor.rotation());
+        const Rot3_ mount = estimateRotation
+                                ? Expression<Rot3>(R(0))
+                                : Expression<Rot3>(sensor.rotation());
         const Vector3_ arm =
             estimateArm ? Vector3_(L(0)) : Vector3_(sensor.translation());
         const Double_ gain = estimateScale ? Double_(S(0)) : Double_(scale);
+        const auto body = unrotate(rotation(Pose3_(X(0))), Vector3_(V(0)));
         const auto prediction =
-            gain * bodyVelocity(X(0), V(0), omega, rotation, arm);
+            gain * unrotate(mount, body + cross(Vector3_(omega), arm));
         const ExpressionFactor<Vector3> factor(unitModel(), measured,
                                                prediction);
         EXPECT(factor.size() == values.size());
@@ -409,9 +439,9 @@ TEST(BodyVelocityExpression, RotationOnly) {
   for (const Vector3& velocity : {Vector3(4, 0, 0), Vector3(0, 3, 0)}) {
     const Vector3 measured =
         BodyVelocityFactor::SensorVelocity(Pose3(), velocity, omega, sensor);
-    graph.addExpressionFactor(
-        unitModel(), measured,
-        bodyVelocity(Pose3(), velocity, omega, R(0), sensor.translation()));
+    const Vector3 corrected = velocity + omega.cross(sensor.translation());
+    graph.addExpressionFactor(unitModel(), measured,
+                              unrotate(Rot3_(R(0)), Vector3_(corrected)));
   }
   Values initial;
   initial.insert(R(0), Rot3());
