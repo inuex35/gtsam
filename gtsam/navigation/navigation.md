@@ -94,6 +94,26 @@ These factors connect a `Pose3` and a navigation-frame velocity, the variables o
 | `NhcFactor` | zero lateral and vertical velocity | |
 | `NhcFactorCalib` | the same | mounting pitch and yaw |
 
+#### Calibrating selected sensor parameters in C++
+
+Include `gtsam/navigation/BodyVelocityExpression.h` and
+`gtsam/nonlinear/ExpressionFactor.h` to choose which parameters to estimate.
+For example, share a sensor-to-body rotation `R(0)` across epochs, keep the
+lever arm fixed in body coordinates (m), and use unit scale.
+
+```cpp
+const Point3 leverArm(1.5, -0.3, 0.6);
+const auto prediction = bodyVelocity(X(k), V(k), omega, R(0), leverArm);
+graph.addExpressionFactor(noise, measured, prediction);
+```
+
+Here `omega` is the bias-corrected body rate (rad/s) and `measured` is the
+sensor-frame velocity (m/s). Initialize `R(0)` as a `Rot3` in `Values`.
+Replace `leverArm` with a `Point3` key to estimate it too, or pass one
+`Pose3` key in place of both mounting arguments. To estimate scale, use
+`Double_(S(0)) * prediction` and initialize `S(0)` as a double.
+Only keys enter the optimization. Fixed parameters require no priors.
+
 ### Magnetic Field Integration
 
 - **[MagFactor](doc/MagFactor.ipynb)**: Factor for incorporating magnetic field measurements.

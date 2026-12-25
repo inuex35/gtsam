@@ -20,9 +20,11 @@
 #include <gtsam/geometry/Unit3.h>
 #include <gtsam/inference/Symbol.h>
 #include <gtsam/linear/HessianFactor.h>
+#include <gtsam/navigation/BodyVelocityExpression.h>
 #include <gtsam/navigation/BodyVelocityFactor.h>
 #include <gtsam/navigation/NhcFactor.h>
 #include <gtsam/navigation/Scenario.h>
+#include <gtsam/nonlinear/ExpressionFactor.h>
 #include <gtsam/nonlinear/LevenbergMarquardtOptimizer.h>
 #include <gtsam/nonlinear/NonlinearFactorGraph.h>
 #include <gtsam/nonlinear/Values.h>
@@ -356,6 +358,66 @@ TEST(BodyVelocityFactorCalib, SmallSigmasHoldParts) {
 
 }  // namespace body_velocity_calibration
 /* ************************************************************************* */
+
+// Check constants, keys and the chain rule for each calibration subset.
+TEST(BodyVelocityExpression, CalibrationSubsets) {
+  using symbol_shorthand::L;
+  using symbol_shorthand::R;
+  const Pose3 sensor = bodyPoseOfSensor();
+  const Pose3 pose(Rot3::Ypr(0.5, -0.1, 0.3), Point3(3, 4, 5));
+  const Vector3 velocity(3, 4, 1), omega(0.4, 0.1, -0.3), measured(1, 2, 3);
+  const double scale = 1.03;
+  const Vector3 expected = scale * BodyVelocityFactor::SensorVelocity(
+                                       pose, velocity, omega, sensor) -
+                           measured;
+  for (bool estimateRotation : {false, true}) {
+    for (bool estimateArm : {false, true}) {
+      for (bool estimateScale : {false, true}) {
+        Values values;
+        values.insert(X(0), pose);
+        values.insert(V(0), velocity);
+        if (estimateRotation) values.insert(R(0), sensor.rotation());
+        if (estimateArm) values.insert(L(0), sensor.translation());
+        if (estimateScale) values.insert(S(0), scale);
+
+        const Expression<Rot3> rotation =
+            estimateRotation ? Expression<Rot3>(R(0))
+                             : Expression<Rot3>(sensor.rotation());
+        const Vector3_ arm =
+            estimateArm ? Vector3_(L(0)) : Vector3_(sensor.translation());
+        const Double_ gain = estimateScale ? Double_(S(0)) : Double_(scale);
+        const auto prediction =
+            gain * bodyVelocity(X(0), V(0), omega, rotation, arm);
+        const ExpressionFactor<Vector3> factor(unitModel(), measured,
+                                               prediction);
+        EXPECT(factor.size() == values.size());
+        EXPECT(assert_equal(Vector(expected), factor.unwhitenedError(values),
+                            1e-10));
+        EXPECT_CORRECT_FACTOR_JACOBIANS(factor, values, 1e-5, 1e-6);
+      }
+    }
+  }
+}
+
+// Estimate only rotation with a known lever arm and scale. No calibration
+// priors.
+TEST(BodyVelocityExpression, RotationOnly) {
+  using symbol_shorthand::R;
+  const Pose3 sensor = bodyPoseOfSensor();
+  NonlinearFactorGraph graph;
+  const Vector3 omega(0.3, 0.4, -0.2);
+  for (const Vector3& velocity : {Vector3(4, 0, 0), Vector3(0, 3, 0)}) {
+    const Vector3 measured =
+        BodyVelocityFactor::SensorVelocity(Pose3(), velocity, omega, sensor);
+    graph.addExpressionFactor(
+        unitModel(), measured,
+        bodyVelocity(Pose3(), velocity, omega, R(0), sensor.translation()));
+  }
+  Values initial;
+  initial.insert(R(0), Rot3());
+  const auto result = LevenbergMarquardtOptimizer(graph, initial).optimize();
+  EXPECT(assert_equal(sensor.rotation(), result.at<Rot3>(R(0)), 1e-6));
+}
 
 // Clones are equal, and factors that differ in a key, the noise model, or any
 // field are not.
