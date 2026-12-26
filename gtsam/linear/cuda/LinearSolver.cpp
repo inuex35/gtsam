@@ -134,6 +134,13 @@ void LinearSolverSession::solve(const DeviceSparseSpdSystem& system,
   impl_->cudss->solve(system, solution, stream);
 }
 
+void LinearSolverSession::solveWithCurrentFactorization(
+    const DeviceSparseSpdSystem& system, DeviceArray<double>* solution,
+    cudaStream_t stream) {
+  validate(impl_->options, LinearSystemKind::Sparse);
+  impl_->cudss->solveOnly(system, solution, stream);
+}
+
 void LinearSolverSession::solve(
     const LinearOperator& linearOperator,
     const Preconditioner& preconditioner, const double* rhs,
