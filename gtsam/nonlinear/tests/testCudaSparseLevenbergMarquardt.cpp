@@ -1,3 +1,4 @@
+#include <Eigen/Cholesky>
 /* ----------------------------------------------------------------------------
 
  * GTSAM Copyright 2010, Georgia Tech Research Corporation,
@@ -1979,6 +1980,116 @@ TEST(BatchedLM, IndependentRetries) {
   CHECK(batch.diagnostics[1].lambdaAttempts > 1);
   CHECK(batch.diagnostics[1].termination ==
         SparseLevenbergMarquardtTerminationReason::LambdaUpperBound);
+}
+
+TEST(SparseLevenbergMarquardt, SolveAdjointCudssReusesFactorization) {
+  if (!CanRunSparseLevenbergMarquardt()) return;
+  const auto problem = MakePose2LmProblem();
+  SparseLevenbergMarquardtParams params;
+  params.linear.backend = LinearSolverType::Cudss;
+  params.fallbackOnUnsupported = false;
+  SparseLevenbergMarquardtOptimizer optimizer(problem.graph, problem.initial,
+                                              params);
+  const Values solved = optimizer.optimize();
+
+  // Reference H at converged solution
+  const auto gfg = problem.graph.linearize(solved);
+  const KeyInfo keyInfo(solved.dims());
+  const auto [H, _] = gfg->hessian(keyInfo.ordering());
+
+  Vector rhsVec1 = Vector::LinSpaced(H.rows(), 1.0, static_cast<double>(H.rows()));
+  Vector rhsVec2 = -0.5 * rhsVec1.reverse();
+  const VectorValues rhs1 = buildVectorValues(rhsVec1, keyInfo);
+  const VectorValues rhs2 = buildVectorValues(rhsVec2, keyInfo);
+
+  const VectorValues v1 = optimizer.solveAdjoint(rhs1, 0.0);
+  const size_t factCountAfterFirst =
+      optimizer.result().linearSolveStats.factorizationCount;
+  const size_t solveCountAfterFirst =
+      optimizer.result().linearSolveStats.solveCount;
+
+  const VectorValues v2 = optimizer.solveAdjoint(rhs2, 0.0);
+  EXPECT_LONGS_EQUAL(factCountAfterFirst,
+                     optimizer.result().linearSolveStats.factorizationCount);
+  EXPECT_LONGS_EQUAL(solveCountAfterFirst + 1,
+                     optimizer.result().linearSolveStats.solveCount);
+
+  const Vector expected1 = H.ldlt().solve(rhsVec1);
+  const Vector expected2 = H.ldlt().solve(rhsVec2);
+  EXPECT(assert_equal(buildVectorValues(expected1, keyInfo), v1, 1e-8));
+  EXPECT(assert_equal(buildVectorValues(expected2, keyInfo), v2, 1e-8));
+}
+
+TEST(SparseLevenbergMarquardt, SolveAdjointPcgMatchesReference) {
+  if (!CanRunCudaSparsePcg()) return;
+  const auto problem = MakePose2LmProblem();
+  SparseLevenbergMarquardtParams params;
+  params.linear.backend = LinearSolverType::Pcg;
+  params.fallbackOnUnsupported = false;
+  params.pcg.relativeTolerance = 1e-12;
+  params.pcg.maxIterations = 500;
+  SparseLevenbergMarquardtOptimizer optimizer(problem.graph, problem.initial,
+                                              params);
+  const Values solved = optimizer.optimize();
+
+  const auto gfg = problem.graph.linearize(solved);
+  const KeyInfo keyInfo(solved.dims());
+  const auto [H, _] = gfg->hessian(keyInfo.ordering());
+
+  Vector rhsVec = Vector::LinSpaced(H.rows(), -1.0, 2.0);
+  const VectorValues v =
+      optimizer.solveAdjoint(buildVectorValues(rhsVec, keyInfo), 0.0);
+  const Vector expected = H.ldlt().solve(rhsVec);
+  EXPECT(assert_equal(buildVectorValues(expected, keyInfo), v, 1e-6));
+}
+
+TEST(BatchedLM, SolveAdjointBatchCudssAndDenseCholeskyMatchReference) {
+  if (!CanRunSparseLevenbergMarquardt()) return;
+  const size_t count = 6;
+  std::vector<NonlinearFactorGraph> graphs(count);
+  std::vector<Values> initials(count);
+  std::vector<VectorValues> rhsList(count);
+
+  for (size_t i = 0; i < count; ++i) {
+    const double s = 1.0 + 0.2 * static_cast<double>(i);
+    graphs[i].addPrior(0, Point2(s, -0.5 * s),
+                       noiseModel::Isotropic::Sigma(2, 0.2));
+    graphs[i].emplace_shared<BetweenFactor<Point2>>(
+        0, 1, Point2(1.0, 0.3 * s), noiseModel::Isotropic::Sigma(2, 0.3));
+    graphs[i].addPrior(1, Point2(s + 1.1, 0.2 * s),
+                       noiseModel::Isotropic::Sigma(2, 0.5));
+    initials[i].insert(0, Point2(0.0, 0.0));
+    initials[i].insert(1, Point2(1.0, 0.0));
+    VectorValues rhs;
+    rhs.insert(0, Vector2(0.5 * s, -1.0));
+    rhs.insert(1, Vector2(-0.3, 0.8 * s));
+    rhsList[i] = rhs;
+  }
+
+  for (const auto backend :
+       {LinearSolverType::Cudss, LinearSolverType::DenseCholesky}) {
+    if (!CanRunBatchBackend(backend)) continue;
+    SparseLevenbergMarquardtParams params;
+    params.linear.backend = backend;
+    params.fallbackOnUnsupported = false;
+    const auto batch = optimizeBatch(graphs, initials, params);
+    const auto adjoints =
+        solveAdjointBatch(graphs, batch.values, rhsList, params, 0.0);
+    EXPECT_LONGS_EQUAL(count, adjoints.size());
+    for (size_t i = 0; i < count; ++i) {
+      const auto gfg = graphs[i].linearize(batch.values[i]);
+      const KeyInfo keyInfo(batch.values[i].dims());
+      const auto [H, _] = gfg->hessian(keyInfo.ordering());
+      Vector rhsFlat(H.rows());
+      for (const auto& [k, entry] : keyInfo) {
+        rhsFlat.segment(static_cast<Eigen::Index>(entry.start),
+                        static_cast<Eigen::Index>(entry.dim)) = rhsList[i].at(k);
+      }
+      const Vector expected = H.ldlt().solve(rhsFlat);
+      EXPECT(assert_equal(buildVectorValues(expected, keyInfo), adjoints[i],
+                          1e-8));
+    }
+  }
 }
 
 }  // namespace sparse_lm_fixture
