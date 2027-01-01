@@ -107,6 +107,89 @@ TEST(RegistrationFactor, FixedTarget) {
                       factor.linearize(values)->augmentedInformation(), 1e-7));
 }
 
+// Check all pose and extrinsic Jacobian blocks against an independent
+// point transformation for both fixed and variable targets.
+TEST(RegistrationFactor, Extrinsics) {
+  const Pose3 E(Rot3::RzRyRx(0.13, -0.24, 0.37), Point3(0.4, -0.2, 0.7));
+  Values values;
+  values.insert(9, target);
+  values.insert(2, source);
+  values.insert(5, E);
+  for (bool fixed : {false, true}) {
+    for (bool keyed : {false, true}) {
+      const auto factor =
+          fixed ? (keyed ? RegistrationFactor(target, 2, matches(), 5)
+                          : RegistrationFactor(target, 2, matches(), E))
+                : (keyed ? RegistrationFactor(9, 2, matches(), 5)
+                          : RegistrationFactor(9, 2, matches(), E));
+      const KeyVector expectedKeys =
+          fixed ? (keyed ? KeyVector{2, 5} : KeyVector{2})
+                : (keyed ? KeyVector{9, 2, 5} : KeyVector{9, 2});
+      EXPECT(factor.keys() == expectedKeys);
+      EXPECT(factor.equals(*factor.clone()));
+
+      const size_t cols = 6 * factor.size() + 1;
+      Matrix expected = Matrix::Zero(cols, cols);
+      for (const auto& match : matches()) {
+        auto residual = [&](const Pose3& a, const Pose3& b,
+                            const Pose3& e) -> Vector3 {
+          const auto targetSensor = fixed ? a : a.compose(e);
+          return targetSensor.transformTo(b.compose(e).transformFrom(match.source)) -
+                 match.target;
+        };
+        Matrix A(3, cols);
+        size_t col = 0;
+        if (!fixed) {
+          A.block<3, 6>(0, col) = numericalDerivative31(residual, target, source, E);
+          col += 6;
+        }
+        A.block<3, 6>(0, col) = numericalDerivative32(residual, target, source, E);
+        col += 6;
+        if (keyed) {
+          A.block<3, 6>(0, col) = numericalDerivative33(residual, target, source, E);
+          col += 6;
+        }
+        A.col(col) = -residual(target, source, E);
+        expected += A.transpose() * match.information * A;
+      }
+      EXPECT_DOUBLES_EQUAL(0.5 * expected(cols - 1, cols - 1),
+                          factor.error(values), 1e-9);
+      EXPECT(assert_equal(expected, factor.linearize(values)->augmentedInformation(),
+                          1e-6));
+    }
+  }
+  // An explicit identity mount is equivalent to using sensor pose keys.
+  EXPECT(assert_equal(
+      RegistrationFactor(9, 2, matches()).linearize(values)->augmentedInformation(),
+      RegistrationFactor(9, 2, matches(), Pose3()).linearize(values)->augmentedInformation()));
+}
+
+// Recover a mounting pose from several independently constrained body
+// motions and a common estimated extrinsic.
+TEST(RegistrationFactor, EstimateExtrinsic) {
+  const Pose3 E(Rot3::RzRyRx(0.13, -0.24, 0.37), Point3(0.4, -0.2, 0.7));
+  const std::vector<Pose3> bodyPoses{
+      Pose3(), Pose3(Rot3::Rx(0.4), Point3(0.5, 0.1, 0.2)),
+      Pose3(Rot3::Ry(0.5), Point3(-0.2, 0.5, 0.1)),
+      Pose3(Rot3::Rz(-0.6), Point3(0.2, 0.4, -0.2))};
+  NonlinearFactorGraph graph;
+  Values initial;
+  for (size_t i = 0; i < bodyPoses.size(); ++i) {
+    graph.addPrior(i, bodyPoses[i], noiseModel::Isotropic::Sigma(6, 0.01));
+    initial.insert(i, bodyPoses[i]);
+    if (i == 0) continue;
+    const Pose3 delta =
+        bodyPoses[0].compose(E).between(bodyPoses[i].compose(E));
+    RegistrationFactor::Correspondences points;
+    for (const auto& match : matches())
+      points.push_back({delta.transformFrom(match.source), match.source});
+    graph.emplace_shared<RegistrationFactor>(0, i, points, 9);
+  }
+  initial.insert(9, Pose3());
+  const Values result = LevenbergMarquardtOptimizer(graph, initial).optimize();
+  EXPECT(assert_equal(E, result.at<Pose3>(9), 1e-6));
+}
+
 // Translation along a plane or line leaves its projected cost unchanged.
 TEST(RegistrationFactor, ProjectedDistances) {
   const Vector3 n = Vector3::UnitZ();
@@ -293,9 +376,18 @@ TEST(RegistrationFactor, Serialization) {
 
   const RegistrationFactor binary(9, 2, matches());
   const RegistrationFactor fixed(target, 2, matches());
+  const Pose3 E(Rot3::Rx(0.3), Point3(0.1, 0.2, 0.3));
+  values.insert(5, E);
+  const RegistrationFactor fixedExtrinsic(9, 2, matches(), E);
+  const RegistrationFactor keyedExtrinsic(9, 2, matches(), 5);
+  const RegistrationFactor mapFixedExtrinsic(target, 2, matches(), E);
+  const RegistrationFactor mapKeyedExtrinsic(target, 2, matches(), 5);
+  const std::vector<const RegistrationFactor*> factors{
+      &binary, &fixed, &fixedExtrinsic, &keyedExtrinsic,
+      &mapFixedExtrinsic, &mapKeyedExtrinsic};
   // Direct round trips into valid factors avoid exposing a public empty
   // constructor solely for serialization.
-  for (const auto* factor : {&binary, &fixed}) {
+  for (const auto* factor : factors) {
     for (const auto mode : {0, 1, 2}) {
       RegistrationFactor loaded(Pose3(), 1, matches());
       if (mode == 0)
@@ -315,8 +407,7 @@ TEST(RegistrationFactor, Serialization) {
   // Polymorphic graph serialization exercises both arities, including
   // construction of the factor through its NonlinearFactor pointer.
   NonlinearFactorGraph graph;
-  graph.add(binary);
-  graph.add(fixed);
+  for (const auto* factor : factors) graph.add(*factor);
   for (const auto mode : {0, 1, 2}) {
     NonlinearFactorGraph loaded;
     if (mode == 0)
@@ -335,6 +426,9 @@ TEST(RegistrationFactor, Serialization) {
 // Reject invalid inputs at construction before they can corrupt a solve.
 TEST(RegistrationFactor, InvalidInputs) {
   CHECK_EXCEPTION(RegistrationFactor(2, 2, matches()), std::invalid_argument);
+  CHECK_EXCEPTION(RegistrationFactor(9, 2, matches(), 9), std::invalid_argument);
+  CHECK_EXCEPTION(RegistrationFactor(9, 2, matches(), 2), std::invalid_argument);
+  CHECK_EXCEPTION(RegistrationFactor(target, 2, matches(), 2), std::invalid_argument);
   CHECK_EXCEPTION(RegistrationFactor(target, 2, {}), std::invalid_argument);
   auto bad = matches();
   bad[0].information(0, 1) = 1;

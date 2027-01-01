@@ -31,7 +31,11 @@ namespace gtsam {
 
 /**
  * Registers a source frame to a variable or fixed target frame.
- * Both poses map local points into world coordinates. Each match contributes
+ * Without calibration, the pose keys map the sensor frames into world
+ * coordinates. With a fixed or keyed body_P_sensor, they instead represent
+ * body poses; both sensor poses are composed with the same extrinsic.
+ * A known target pose always describes the target point-cloud frame.
+ * Each match contributes
  * 0.5 * r' W r with r = target_T_source * source - target. The caller supplies
  * matches and target-frame weights, which stay fixed across linearizations.
  * No correspondence search or covariance update takes place in this factor.
@@ -84,6 +88,24 @@ class GTSAM_EXPORT RegistrationFactor : public NonlinearFactor {
   RegistrationFactor(const Pose3& fixedTargetPose, Key sourceKey,
                      Correspondences correspondences);
 
+  /** Register two body poses with a known shared sensor mounting pose. */
+  RegistrationFactor(Key targetKey, Key sourceKey,
+                     Correspondences correspondences,
+                     const Pose3& body_P_sensor);
+
+  /** Register two body poses while estimating their shared mounting pose. */
+  RegistrationFactor(Key targetKey, Key sourceKey,
+                     Correspondences correspondences, Key sensorFrameKey);
+
+  /** Register a body pose to a known target point-cloud pose. */
+  RegistrationFactor(const Pose3& fixedTargetPose, Key sourceKey,
+                     Correspondences correspondences,
+                     const Pose3& body_P_sensor);
+
+  /** Register to a known target while estimating the sensor mounting pose. */
+  RegistrationFactor(const Pose3& fixedTargetPose, Key sourceKey,
+                     Correspondences correspondences, Key sensorFrameKey);
+
   /// Return the number of residual coordinates before weighting.
   size_t dim() const override { return 3 * correspondences_.size(); }
 
@@ -105,11 +127,27 @@ class GTSAM_EXPORT RegistrationFactor : public NonlinearFactor {
                                             DefaultKeyFormatter) const override;
 
  private:
+  enum class ExtrinsicMode { None, Fixed, Keyed };
+  bool fixedTarget_ = false;
   Pose3 fixedTargetPose_;
+  ExtrinsicMode extrinsicMode_ = ExtrinsicMode::None;
+  Pose3 body_P_sensor_;
   Correspondences correspondences_;
 
+  RegistrationFactor(const KeyVector& keys, bool fixedTarget,
+                     const Pose3& fixedTargetPose, ExtrinsicMode extrinsicMode,
+                     const Pose3& body_P_sensor, Correspondences correspondences);
+
+  bool hasExtrinsic() const { return extrinsicMode_ != ExtrinsicMode::None; }
+  bool estimatesExtrinsic() const {
+    return extrinsicMode_ == ExtrinsicMode::Keyed;
+  }
+  Key sourceKey() const { return keys()[fixedTarget_ ? 0 : 1]; }
+
   Pose3 relativePose(const Values& values,
-                     OptionalJacobian<6, 6> Htarget = {}) const;
+                     OptionalJacobian<6, 6> Htarget = {},
+                     OptionalJacobian<6, 6> Hsource = {},
+                     OptionalJacobian<6, 6> Hsensor = {}) const;
 
 #if GTSAM_ENABLE_BOOST_SERIALIZATION
   // Only Boost may construct an empty factor while loading an archive.
@@ -121,7 +159,10 @@ class GTSAM_EXPORT RegistrationFactor : public NonlinearFactor {
     ar & boost::serialization::make_nvp(
              "NonlinearFactor",
              boost::serialization::base_object<NonlinearFactor>(*this));
+    ar & BOOST_SERIALIZATION_NVP(fixedTarget_);
     ar & BOOST_SERIALIZATION_NVP(fixedTargetPose_);
+    ar & BOOST_SERIALIZATION_NVP(extrinsicMode_);
+    ar & BOOST_SERIALIZATION_NVP(body_P_sensor_);
     ar & BOOST_SERIALIZATION_NVP(correspondences_);
   }
 #endif

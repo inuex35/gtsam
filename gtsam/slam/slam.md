@@ -35,6 +35,24 @@ for plane and line projectors. A fixed anisotropic weight can also represent
 an inverse covariance computed outside the factor. Supply enough independent
 constraints to determine the pose and anchor the graph when both poses vary.
 
+For a graph whose pose keys represent body poses, pass the shared rigid
+sensor mounting pose as the final argument. The same factor can estimate it
+from a Pose3 key instead:
+
+```cpp
+graph.add(RegistrationFactor(targetKey, sourceKey, matches, body_P_sensor));
+graph.add(RegistrationFactor(targetKey, sourceKey, matches, sensorFrameKey));
+```
+
+Both body poses are composed with the same mounting pose, so the relative
+transform is `(world_T_body_target * body_P_sensor).between(world_T_body_source * body_P_sensor)`.
+A fixed map pose is always expressed in the target point-cloud frame;
+only the variable source body pose is composed with the extrinsic in that case.
+Omitting the last argument retains the original sensor-pose API. Fixed
+extrinsics add no graph variables. An estimated extrinsic needs independent
+body pose/motion constraints and sufficiently diverse motion; scan-to-scan
+registration alone cannot identify the mounting pose.
+
 Linearization accumulates a 6-by-6 system for the relative pose and maps it
 to the pose keys once per batch. Correspondence search and weight updates
 belong to the caller. If either changes, replace the factor rather than
