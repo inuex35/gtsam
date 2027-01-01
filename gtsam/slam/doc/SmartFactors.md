@@ -158,3 +158,51 @@ Source: [https://github.com/borglab/gtsam/blob/develop/gtsam/slam/JacobianFactor
 ## Conclusion
 
 Smart factors provide a powerful mechanism for efficiently handling landmark-based constraints in SLAM and SfM. By implicitly marginalizing landmarks, they reduce the size of the state space and enable the use of specialized linear factor representations like `gtsam.RegularImplicitSchurFactor`, which are highly effective when combined with iterative solvers like Conjugate Gradient. Understanding the underlying mathematical connection to the Schur complement and the different linearization options allows users to choose the most appropriate configuration for their specific problem and solver.
+
+## Fitting a shared plane, line, or point (C++)
+
+Use one `SmartGeometryFactor` for each group of observations of the same
+geometric feature. For example, two scans may each contain samples of the
+same wall. The samples need no one-to-one pairing. Supply points in their
+respective sensor frames and poses that map those frames into the world.
+
+```cpp
+#include <gtsam/nonlinear/NonlinearFactorGraph.h>
+#include <gtsam/slam/SmartGeometryFactor.h>
+
+void addWall(gtsam::NonlinearFactorGraph& graph, gtsam::Key first,
+             gtsam::Key second, const std::vector<gtsam::Point3>& scanA,
+             const std::vector<gtsam::Point3>& scanB, double sigma) {
+  const auto count = scanA.size() + scanB.size();
+  auto wall = gtsam::SmartGeometryFactor<gtsam::Pose3>::Plane(
+      count / (sigma * sigma));
+  for (const auto& p : scanA) wall->add(p, first);
+  for (const auto& p : scanB) wall->add(p, second);
+  graph.add(wall);
+}
+```
+
+Finish adding observations before inserting the factor. The caller selects
+which points belong to the wall. A single plane leaves motion along the
+plane and rotation about its normal unobservable. Use other features and
+anchor the global frame to constrain the remaining degrees of freedom.
+
+The factor fits the primitive at each evaluation using the population
+covariance of the transformed points. With the scale above, the cost is
+half the sum of squared perpendicular distances divided by `sigma²`.
+The default scale of one gives half the mean squared distance.
+
+| Pose | Factory | Fitted primitive | Covariance eigenvalues summed |
+| --- | --- | --- | --- |
+| Pose3 | Plane | Plane | Smallest |
+| Pose3 | Edge | Line | Two smallest |
+| Pose3 | PointClusterFactor | Centroid | All three |
+| Pose2 | Line2D | Line | Smallest |
+
+Linearization returns a dense Hessian factor over the observing poses.
+By default negative Hessian eigenvalues are clipped to zero. Passing
+`false` as the second factory argument disables projection for solvers
+that can handle indefinite curvature. If a repeated eigenvalue straddles
+the selected and unselected directions, the fitted subspace is ambiguous.
+The factor uses the eigensolver's basis and skips the singular curvature
+term. Avoid such groups when selecting observations.
