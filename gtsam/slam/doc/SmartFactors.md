@@ -200,9 +200,13 @@ The default scale of one gives half the mean squared distance.
 | Pose2 | Line2D | Line | Smallest |
 
 Linearization returns a dense Hessian factor over the observing poses.
-By default negative Hessian eigenvalues are clipped to zero. Passing
-`false` as the second factory argument disables projection for solvers
-that can handle indefinite curvature. If a repeated eigenvalue straddles
+By default the factor linearizes point residuals jointly with the fitted
+frame and eliminates the frame by a Schur complement. This Gauss-Newton
+approximation is positive semidefinite and preserves the freedom to move
+all observing poses together, even when the points have nonzero residuals.
+
+Pass `false` as the second factory argument for the exact Hessian, which
+can be indefinite. If a repeated eigenvalue straddles
 the selected and unselected directions, the fitted subspace is ambiguous.
 The factor uses the eigensolver's basis and skips the singular curvature
 term. Avoid such groups when selecting observations.

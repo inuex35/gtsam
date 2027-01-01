@@ -17,6 +17,7 @@
 #include <gtsam/nonlinear/ISAM2.h>
 #include <gtsam/slam/SmartGeometryFactor.h>
 
+#include <Eigen/QR>
 #include <cmath>
 #include <limits>
 
@@ -109,24 +110,64 @@ TEST(SmartGeometryFactor, ExactLinearization) {
   CHECK(derivatives::discrepancy(*Geometry2::Line2D(2.5, false)).isZero(1e-5));
 }
 
-// Two opposite points maximize their separation under rotation. Projection
-// should remove negative curvature while preserving the gradient and cost.
-TEST(SmartGeometryFactor, ProjectHessian) {
-  auto exact = Geometry3::PointClusterFactor(1, false);
-  auto projected = Geometry3::PointClusterFactor();
-  for (const auto& factor : {exact, projected}) {
-    factor->add(Point3(1, 0, 0), 0);
-    factor->add(Point3(-1, 0, 0), 1);
-  }
+// Compare the compressed linearization against pointwise Jacobians. The
+// principal directions of this box are the coordinate axes in reverse order.
+TEST(SmartGeometryFactor, EliminateFrame) {
+  const Pose3 first(Rot3::RzRyRx(0.2, -0.1, 0.4), Point3(1, -2, 3));
+  const Pose3 second(Rot3::RzRyRx(-0.2, 0.3, -0.1), Point3(-1, 1, 2));
   Values poses;
-  poses.insert(0, Pose3());
-  poses.insert(1, Pose3());
-  const Matrix raw = exact->linearize(poses)->augmentedInformation();
-  const Matrix psd = projected->linearize(poses)->augmentedInformation();
-  CHECK(raw(2, 2) < 0);
-  CHECK(raw.rightCols(1).isApprox(psd.rightCols(1)));
-  const Eigen::SelfAdjointEigenSolver<Matrix> eig(psd.topLeftCorner(12, 12));
-  CHECK(eig.eigenvalues().minCoeff() >= -1e-12);
+  poses.insert(9, first);
+  poses.insert(3, second);
+  Matrix gauge(12, 6);
+  gauge.topRows(6) = first.inverse().AdjointMap();
+  gauge.bottomRows(6) = second.inverse().AdjointMap();
+  for (const auto& factor : {Geometry3::Plane(8), Geometry3::Edge(8),
+                             Geometry3::PointClusterFactor(8)}) {
+    Geometry3 exact(factor->weights(), 8, false);
+    const Eigen::Index d = static_cast<Eigen::Index>(factor->weights().sum());
+    Matrix J = Matrix::Zero(8 * d, 12);
+    Eigen::Index row = 0;
+    for (double x : {-3., 3.}) {
+      for (double y : {-2., 2.}) {
+        for (Key key : {9, 3}) {
+          const Pose3& pose = key == 9 ? first : second;
+          const Point3 p = pose.transformTo(Point3(x, y, key == 9 ? 1 : -1));
+          factor->add(p, key);
+          exact.add(p, key);
+          Matrix36 H;
+          pose.transformFrom(p, H);
+          J.block(row, key == 9 ? 0 : 6, d, 6) = H.bottomRows(d);
+          row += d;
+        }
+      }
+    }
+    const Matrix frame = J * gauge;
+    const Matrix reduced = J - frame * frame.colPivHouseholderQr().solve(J);
+    const Matrix info = factor->linearize(poses)->augmentedInformation();
+    const Matrix H = info.topLeftCorner(12, 12);
+    CHECK(H.isApprox(reduced.transpose() * reduced, 1e-10));
+    CHECK((H * gauge).isZero(1e-9));
+    const Matrix raw = exact.linearize(poses)->augmentedInformation();
+    CHECK((info.rightCols(1) - raw.rightCols(1)).isZero(1e-10));
+  }
+}
+
+// Nonzero residuals must not constrain a common rotation or translation.
+TEST(SmartGeometryFactor, LineGauge) {
+  auto line = Geometry2::Line2D(3);
+  const Pose2 second(2, -1, 0.3);
+  Values poses;
+  poses.insert(1, Pose2());
+  poses.insert(2, second);
+  for (int i = 0; i < 10; ++i) line->add(Point2(i, std::sin(i)), 1 + i % 2);
+  Matrix gauge(6, 3);
+  gauge.topRows(3).setIdentity();
+  gauge.bottomRows(3) = second.inverse().AdjointMap();
+  const Matrix H = line->linearize(poses)->information();
+  CHECK((H * gauge).isZero(1e-9));
+  CHECK(H.norm() > 0);
+  CHECK(Eigen::SelfAdjointEigenSolver<Matrix>(H).eigenvalues().minCoeff() >=
+        -1e-10);
 }
 
 // An empty factor has zero cost. A single pose can only contribute a constant.

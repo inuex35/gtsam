@@ -75,9 +75,9 @@ namespace gtsam {
  * Use scale = N / (sigma * sigma) for independent isotropic point noise.
  *
  * Stores one homogeneous second moment per pose. For K poses, evaluation
- * costs O(K), Hessian assembly O(K^2), and optional PSD projection O(K^3).
- * The analytical Hessian can be indefinite away from a minimum. Projection
- * clips negative eigenvalues without changing the gradient or cost.
+ * costs O(K) and Hessian assembly O(K^2). The default Gauss-Newton
+ * linearization eliminates the fitted frame, preserving the null space
+ * of common rigid motions even when the residuals are nonzero.
  *
  * @tparam Pose Pose2 or Pose3.
  */
@@ -107,13 +107,14 @@ class SmartGeometryFactor : public NonlinearFactor {
   /**
    * @param weights Multipliers for the covariance eigenvalues, smallest first.
    * @param scale Positive multiplier for the entire cost.
-   * @param projectPSD Clip negative Hessian eigenvalues when linearizing.
+   * @param gaussNewton Use the reduced Gauss-Newton Hessian. Set to false
+   * to use the exact, potentially indefinite second derivative.
    * @throws std::invalid_argument for nonfinite inputs, nonpositive scale,
    * negative weights or all-zero weights.
    */
   explicit SmartGeometryFactor(const VectorD& weights, double scale = 1.0,
-                               bool projectPSD = true)
-      : weights_(weights), scale_(scale), projectPSD_(projectPSD) {
+                               bool gaussNewton = true)
+      : weights_(weights), scale_(scale), gaussNewton_(gaussNewton) {
     if (!weights.allFinite() || weights.minCoeff() < 0 || weights.isZero(0) ||
         !std::isfinite(scale) || scale <= 0) {
       throw std::invalid_argument(
@@ -123,28 +124,28 @@ class SmartGeometryFactor : public NonlinearFactor {
   }
 
   /// Penalize squared distances to the best-fit plane in 3D.
-  static shared_ptr Plane(double scale = 1.0, bool projectPSD = true) {
+  static shared_ptr Plane(double scale = 1.0, bool gaussNewton = true) {
     static_assert(Dim == 3, "Plane requires Pose3");
-    return makeGeometry(1, scale, projectPSD);
+    return makeGeometry(1, scale, gaussNewton);
   }
 
   /// Penalize squared distances to the best-fit line in 3D.
-  static shared_ptr Edge(double scale = 1.0, bool projectPSD = true) {
+  static shared_ptr Edge(double scale = 1.0, bool gaussNewton = true) {
     static_assert(Dim == 3, "Edge requires Pose3");
-    return makeGeometry(2, scale, projectPSD);
+    return makeGeometry(2, scale, gaussNewton);
   }
 
   /// Penalize squared distances to the best-fit point in 3D.
   static shared_ptr PointClusterFactor(double scale = 1.0,
-                                       bool projectPSD = true) {
+                                       bool gaussNewton = true) {
     static_assert(Dim == 3, "PointClusterFactor requires Pose3");
-    return makeGeometry(3, scale, projectPSD);
+    return makeGeometry(3, scale, gaussNewton);
   }
 
   /// Penalize squared distances to the best-fit line in 2D.
-  static shared_ptr Line2D(double scale = 1.0, bool projectPSD = true) {
+  static shared_ptr Line2D(double scale = 1.0, bool gaussNewton = true) {
     static_assert(Dim == 2, "Line2D requires Pose2");
-    return makeGeometry(1, scale, projectPSD);
+    return makeGeometry(1, scale, gaussNewton);
   }
 
   /**
@@ -197,7 +198,7 @@ class SmartGeometryFactor : public NonlinearFactor {
     const auto* e = dynamic_cast<const This*>(&expected);
     if (!e || !Base::equals(expected, tol)) return false;
 
-    if (totalPoints_ != e->totalPoints_ || projectPSD_ != e->projectPSD_ ||
+    if (totalPoints_ != e->totalPoints_ || gaussNewton_ != e->gaussNewton_ ||
         std::abs(scale_ - e->scale_) > tol ||
         !weights_.isApprox(e->weights_, tol))
       return false;
@@ -219,8 +220,10 @@ class SmartGeometryFactor : public NonlinearFactor {
     Matrix hessian = Matrix::Zero(n, n);
     // A rigid transformation of a single cloud leaves its spectrum unchanged.
     if (size() > 1) {
-      derivatives(poses, dist, gradient, hessian);
-      if (projectPSD_) projectPSD(hessian);
+      if (gaussNewton_)
+        gaussNewton(poses, dist, gradient, hessian);
+      else
+        derivatives(poses, dist, gradient, hessian);
     }
     Matrix full(n + 1, n + 1);
     full.topLeftCorner(n, n) = hessian;
@@ -234,10 +237,10 @@ class SmartGeometryFactor : public NonlinearFactor {
   // The squared distance to a fitted subspace is the sum of the smallest
   // eigenvalues, one for each dimension normal to that subspace.
   static shared_ptr makeGeometry(int codimension, double scale,
-                                 bool projectPSD) {
+                                 bool gaussNewton) {
     VectorD weights = VectorD::Zero();
     weights.head(codimension).setOnes();
-    return std::make_shared<This>(weights, scale, projectPSD);
+    return std::make_shared<This>(weights, scale, gaussNewton);
   }
 
   static const std::array<MatrixH, DoF>& generators() {
@@ -288,15 +291,72 @@ class SmartGeometryFactor : public NonlinearFactor {
     return 0.5 * scale_ * weights_.dot(dist.eigenvalues.cwiseMax(0.0));
   }
 
-  void projectPSD(Matrix& hessian) const {
-    Eigen::SelfAdjointEigenSolver<Matrix> eig(hessian);
-    if (eig.info() != Eigen::Success) {
-      throw std::runtime_error(
-          "SmartGeometryFactor Hessian decomposition failed");
+  // Linearize y = U' * (T*p - mean) jointly in the poses and fitted
+  // frame. Each residual coordinate and its pose derivatives are linear
+  // in [p; 1], so their inner products only need the per-pose moments.
+  void gaussNewton(const std::vector<MatrixH>& poses, const Distribution& dist,
+                   Vector& gradient, Matrix& hessian) const {
+    const auto& basis = generators();
+    const auto& U = dist.eigenvectors;
+    Matrix coupling = Matrix::Zero(gradient.size(), DoF);
+    for (size_t k = 0; k < poses.size(); ++k) {
+      const auto R = poses[k].template topLeftCorner<Dim, Dim>();
+      const auto t = poses[k].template topRightCorner<Dim, 1>();
+      Eigen::Matrix<double, Dim, Dim + 1> Y;
+      Y.template leftCols<Dim>() = U.transpose() * R;
+      Y.col(Dim) = U.transpose() * (t - dist.mean);
+      const MatrixH moment = moments_[k] / totalPoints_;
+      for (int m = 0; m < Dim; ++m) {
+        if (weights_[m] == 0) continue;
+        Eigen::Matrix<double, DoF, Dim + 1> J;
+        for (int a = 0; a < DoF; ++a) J.row(a) = Y.row(m) * basis[a];
+        const Eigen::Matrix<double, DoF, Dim + 1> JM = weights_[m] * J * moment;
+        const size_t i = k * DoF;
+        hessian.block(i, i, DoF, DoF).noalias() += JM * J.transpose();
+        gradient.segment(i, DoF).noalias() += JM * Y.row(m).transpose();
+
+        // Frame columns are offsets followed by rotations of axis pairs.
+        // Keep rotations within the normal space too: they can absorb a
+        // common rotation of a noisy line or point cluster.
+        coupling.block(i, m, DoF, 1) = JM.col(Dim);
+        int col = Dim;
+        for (int a = 0; a < Dim; ++a) {
+          for (int b = a + 1; b < Dim; ++b, ++col) {
+            if (m == a)
+              coupling.block(i, col, DoF, 1).noalias() +=
+                  JM * Y.row(b).transpose();
+            if (m == b)
+              coupling.block(i, col, DoF, 1).noalias() -=
+                  JM * Y.row(a).transpose();
+          }
+        }
+      }
     }
-    const auto clamped = eig.eigenvalues().cwiseMax(0.0);
-    hessian.noalias() = eig.eigenvectors() * clamped.asDiagonal() *
-                        eig.eigenvectors().transpose();
+
+    // In the centered principal frame E[y] = 0 and E[yy'] is diagonal.
+    // Thus the frame gradient vanishes and its normal matrix is diagonal.
+    // Eliminate each observable column by a rank-one Schur update.
+    auto eliminate = [&](int col, double diagonal) {
+      if (diagonal > 0) {
+        hessian.noalias() -=
+            (coupling.col(col) / diagonal) * coupling.col(col).transpose();
+      }
+    };
+    for (int a = 0; a < Dim; ++a) eliminate(a, weights_[a]);
+    const auto variance = dist.eigenvalues.cwiseMax(0.0);
+    const double tol =
+        64 * std::numeric_limits<double>::epsilon() * variance.maxCoeff();
+    int col = Dim;
+    for (int a = 0; a < Dim; ++a) {
+      for (int b = a + 1; b < Dim; ++b, ++col) {
+        const double diagonal =
+            weights_[a] * variance[b] + weights_[b] * variance[a];
+        if (diagonal > tol * (weights_[a] + weights_[b]))
+          eliminate(col, diagonal);
+      }
+    }
+    gradient *= scale_;
+    hessian *= scale_;
   }
 
   // Differentiate E[xx'] - mean * mean' for a homogeneous moment variation.
@@ -379,7 +439,7 @@ class SmartGeometryFactor : public NonlinearFactor {
 
   VectorD weights_;
   double scale_;
-  bool projectPSD_;
+  bool gaussNewton_;
   size_t totalPoints_ = 0;
   // Sum of [p; 1] [p; 1]^T for each key, in factor key order.
   std::vector<MatrixH> moments_;
